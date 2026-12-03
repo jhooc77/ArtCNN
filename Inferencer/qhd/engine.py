@@ -32,13 +32,15 @@ MODEL_SPECS = {
         "num_convs": 51,
         "blocks": 16,
         "act": "silu",
-        # Full-frame body (0% halo, STG.E.EF + direct_full_silu_store) + L2-tiled final stage.
-        "group_blocks": 0,
-        "tile_720p": (240, 320),
-        "tile_1080p": (360, 240),
+        # Full-frame residual body + kept head buffer -> single full-frame L49 + fused tail.
+        "group_blocks_720p": 0,
+        "group_blocks_1080p": 0,
+        "tile_720p": (360, 320),
+        "tile_1080p": (270, 480),
         "swizzle_720p": 0,
-        "swizzle_1080p": 2,
-        "use_mapped_out": True,
+        "swizzle_1080p": 0,
+        "use_mapped_out_8bit": True,
+        "use_mapped_out_10bit": True,
     },
     "R8F64": {
         "name": "R8F64",
@@ -48,13 +50,15 @@ MODEL_SPECS = {
         "num_convs": 27,
         "blocks": 8,
         "act": "silu",
-        # 2D L2-tiled per-ResBlock body (<=16 MiB tiles stay L2-hot, <0.01 ms skip cost).
-        "group_blocks": 1,
+        # 2D L2-tiled body: G=1 240x428 @ 720p, G=2 360x384 @ 1080p (swz=1).
+        "group_blocks_720p": 1,
+        "group_blocks_1080p": 2,
         "tile_720p": (240, 428),
-        "tile_1080p": (276, 384),
-        "swizzle_720p": 0,
+        "tile_1080p": (360, 384),
+        "swizzle_720p": 1,
         "swizzle_1080p": 1,
-        "use_mapped_out": True,
+        "use_mapped_out_8bit": True,
+        "use_mapped_out_10bit": True,
     },
     "C4F32": {
         "name": "C4F32",
@@ -65,12 +69,14 @@ MODEL_SPECS = {
         "blocks": 0,
         "act": "relu",
         # 1-pass L2-resident 5-layer ReLU + Skip body (ZERO full-frame DRAM feature buffers).
-        "group_blocks": 0,
-        "tile_720p": (360, 640),
+        "group_blocks_720p": 0,
+        "group_blocks_1080p": 0,
+        "tile_720p": (240, 1280),
         "tile_1080p": (360, 960),
         "swizzle_720p": 0,
         "swizzle_1080p": 0,
-        "use_mapped_out": True,
+        "use_mapped_out_8bit": False,
+        "use_mapped_out_10bit": True,
     },
 }
 _SHA_TO_MODEL = {spec["sha256"]: name for name, spec in MODEL_SPECS.items()}
@@ -271,14 +277,29 @@ def _plan_schedule(spec, height, width, use_bicubic, group_blocks=None, tile_hw=
     x_starts = list(range(0, width, tw))
 
     if blocks > 0:
-        g = spec["group_blocks"] if group_blocks is None else int(group_blocks)
+        default_g = spec["group_blocks_1080p"] if (height, width) == (1080, 1920) else spec["group_blocks_720p"]
+        g = default_g if group_blocks is None else int(group_blocks)
         if g < 0 or (g > 0 and (blocks % g) != 0):
             raise ValueError(f"group_blocks={g} must be 0 (full-frame body) or evenly divide blocks={blocks}")
     else:
         g = 0
 
-    # Full-frame residual body + L2-tiled final stage (head recompute + L_last + tail).
+    # Full-frame residual body + kept head buffer -> single full-frame L_last + fused tail (default for R16F96).
+    # If tile_hw is explicitly passed with group_blocks=0, runs L2-tiled final stage instead (saves 1 full-frame buf).
     if blocks > 0 and g == 0:
+        if tile_hw is None:
+            tail_roi = (0, (height * 4) // 3, 0, (width * 4) // 3) if use_bicubic else (0, height, 0, width)
+            return {
+                "mode": "full_body_kept_head",
+                "n_stages": 0,
+                "stages": [],
+                "final_tiles": [],
+                "tail_roi": tail_roi,
+                "max_buf_px": 0,
+                "use_bicubic": use_bicubic,
+                "tile_hw": (height, width),
+                "group_blocks": 0,
+            }
         final_tiles = []
         max_buf_px = 0
         for y0 in y_starts:
@@ -477,8 +498,15 @@ class Engine:
             self.native_graph = None
 
         # Allocate minimal full-frame and L2-resident tile buffers for the chosen schedule.
-        if self._plan_qhd["mode"] == "full_body":
-            # Full-frame residual body: x_cur, h1, h2 (no 4th full-frame head buffer!) + 1 tile buf for L_last.
+        if self._plan_qhd["mode"] == "full_body_kept_head":
+            # Full-frame residual body with kept head buffer: head, x_cur, h1, h2 (zero tile scratch!).
+            self.stage_bufs = [
+                torch.empty((self.height, self.width, c), device=self.device, dtype=torch.float16)
+                for _ in range(4)
+            ]
+            n_tile_bufs = 0
+        elif self._plan_qhd["mode"] == "full_body":
+            # Full-frame residual body + L2-tiled final stage: x_cur, h1, h2 + 1 tile buf for L_last.
             self.stage_bufs = [
                 torch.empty((self.height, self.width, c), device=self.device, dtype=torch.float16)
                 for _ in range(3)
@@ -590,7 +618,24 @@ class Engine:
                 run_tail(t1, boxes[4], tile["tail_roi"])
             return
 
-        # Mode B: Full-frame residual body (0% halo) + L2-tiled final stage (R16F96 default).
+        # Mode B0: Full-frame residual body + kept head buffer -> single full-frame L_last + fused tail (R16F96 default).
+        if plan["mode"] == "full_body_kept_head":
+            head_buf, x_cur, h1, h2 = (b.data_ptr() for b in self.stage_bufs)
+            body_swz = self.swizzle
+            run_head(head_buf, full_box)
+            for bi in range(blocks):
+                l1 = 3 * bi + 1
+                src_ptr = head_buf if bi == 0 else x_cur
+                self._call_conv(l1, src_ptr, full_box, None, None, h1, full_box, 0, body_swz, stream)
+                self._call_conv(l1 + 1, h1, full_box, None, None, h2, full_box, 0, body_swz, stream)
+                # Block 0 preserves head_buf; blocks 1..N-1 accumulate in-place (out == skip).
+                self._call_conv(l1 + 2, h2, full_box, src_ptr, full_box, x_cur, full_box, 1, body_swz, stream)
+            last_layer = 3 * blocks + 1
+            self._call_conv(last_layer, x_cur, full_box, head_buf, full_box, h1, full_box, 1, body_swz, stream)
+            run_tail(h1, full_box, plan["tail_roi"])
+            return
+
+        # Mode B1: Full-frame residual body + L2-tiled final stage (explicit tile_hw override with group_blocks=0).
         if plan["mode"] == "full_body":
             x_cur, h1, h2 = (b.data_ptr() for b in self.stage_bufs)
             t0 = self.tile_bufs[0].data_ptr()
@@ -726,7 +771,8 @@ class LumaTransfer:
         self._out_shape = tuple(engine.qhd.shape)
         self._in_bytes = engine.height * engine.width * self._itemsize
         self._out_bytes = self._out_shape[0] * self._out_shape[1] * self._itemsize
-        self._use_mapped_out = bool(engine.spec["use_mapped_out"] if use_mapped_out is None else use_mapped_out)
+        mapped_key = "use_mapped_out_10bit" if bits == 10 else "use_mapped_out_8bit"
+        self._use_mapped_out = bool(engine.spec[mapped_key] if use_mapped_out is None else use_mapped_out)
         self._cudart = _load_cudart()
 
         self.input = torch.empty(self._in_shape, dtype=code_dtype, device=engine.device)
