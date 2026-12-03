@@ -200,6 +200,27 @@ def _check(status, layer):
         raise RuntimeError(f"ArtCNN CUDA launch failed at layer {layer} (CUDA error {status})")
 
 
+def _capture_graph(device, stream, body_fn):
+    """Warm up and capture body_fn into a CUDAGraph, always restoring the caller's stream."""
+    prev_stream = torch.cuda.current_stream(device)
+    graph = torch.cuda.CUDAGraph()
+    try:
+        body_fn()
+        stream.synchronize()
+        with torch.cuda.graph(graph):
+            body_fn()
+    except Exception:
+        torch.cuda.set_stream(prev_stream)
+        try:
+            stream.synchronize()
+        except Exception:
+            pass
+        raise
+    finally:
+        torch.cuda.set_stream(prev_stream)
+    return graph
+
+
 def resolve_model_spec(model_path=None, model=None):
     """Resolve (Path, spec_dict, raw_onnx_bytes) with SHA-256 auto-detection."""
     model_key = None
@@ -535,11 +556,7 @@ class Engine:
         ]
 
         self.stream = torch.cuda.current_stream(self.device)
-        self.graph = torch.cuda.CUDAGraph()
-        self._forward_qhd()
-        self.stream.synchronize()
-        with torch.cuda.graph(self.graph):
-            self._forward_qhd()
+        self.graph = _capture_graph(self.device, self.stream, self._forward_qhd)
         if not self.is_qhd_bicubic:
             self.native_graph = self.graph
 
@@ -734,19 +751,11 @@ class Engine:
         if self.native_graph is not None:
             return
         native = torch.empty((self.height * 2, self.width * 2), device=self.device, dtype=torch.float32)
-        graph = torch.cuda.CUDAGraph()
         prev_native = self.native
         self.native = native
         try:
-            self._forward_native()
-            self.stream.synchronize()
-            with torch.cuda.graph(graph):
-                self._forward_native()
+            graph = _capture_graph(self.device, self.stream, self._forward_native)
         except Exception:
-            try:
-                self.stream.synchronize()
-            except Exception:
-                pass
             self.native = prev_native
             raise
         self.native_graph = graph
@@ -821,12 +830,7 @@ class LumaTransfer:
             _check(engine.lib.luma_set_frame_params(self._h_params, 0, (1 << bits) - 1), "frame params init")
 
             with torch.cuda.stream(engine.stream):
-                graph = torch.cuda.CUDAGraph()
-                self._record_transfer()
-                engine.stream.synchronize()
-                with torch.cuda.graph(graph):
-                    self._record_transfer()
-                self.graph = graph
+                self.graph = _capture_graph(engine.device, engine.stream, self._record_transfer)
         except Exception:
             try:
                 engine.stream.synchronize()

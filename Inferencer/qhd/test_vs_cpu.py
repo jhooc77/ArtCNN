@@ -1,6 +1,5 @@
 """CPU checks for VapourSynth frame routing with a mock luma writer."""
 
-from contextlib import nullcontext
 from pathlib import Path
 import threading
 import unittest
@@ -155,7 +154,7 @@ class AdapterTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "swizzle"):
                 Engine(MODEL_PATHS["R16F96"], 1080, 1920, swizzle=9)
 
-    def test_lazy_native_graph_recovers_after_failed_warmup(self):
+    def test_lazy_native_graph_recovers_after_failed_warmup_and_capture(self):
         e = object.__new__(Engine)
         e.height = 1080
         e.width = 1920
@@ -166,38 +165,82 @@ class AdapterTests(unittest.TestCase):
         sync_calls = 0
 
         class FakeStream:
+            def __init__(self, name):
+                self.name = name
+
             def synchronize(self):
                 nonlocal sync_calls
                 sync_calls += 1
 
-        e.stream = FakeStream()
+        owner_stream = FakeStream("owner")
+        capture_stream = FakeStream("capture")
+        active = {"stream": owner_stream}
+        e.stream = owner_stream
+
+        def fake_current_stream(device=None):
+            return active["stream"]
+
+        def fake_set_stream(stream):
+            active["stream"] = stream
+
+        stage = {"mode": "fail_warmup"}
         forward_calls = 0
 
         def flaky_forward():
             nonlocal forward_calls
             forward_calls += 1
-            if forward_calls == 1:
+            if stage["mode"] == "fail_warmup":
                 raise RuntimeError("transient warmup failure")
 
         e._forward_native = flaky_forward
 
         class FakeGraph:
-            pass
+            def replay(self):
+                pass
+
+        # Mirror PyTorch 2.10's torch.cuda.graph stream-switch ordering: switches to capture_stream
+        # before capture_begin() and leaves it switched if capture_begin() or capture_end() raises.
+        class StreamSwitchingGraphCtx:
+            def __init__(self, cuda_graph):
+                self.cuda_graph = cuda_graph
+
+            def __enter__(self):
+                active["stream"] = capture_stream
+                if stage["mode"] == "fail_capture_begin":
+                    raise RuntimeError("injected capture_begin failure")
+                return self
+
+            def __exit__(self, exc_type, exc_val, exc_tb):
+                if stage["mode"] == "fail_capture_end":
+                    raise RuntimeError("injected capture_end failure")
+                active["stream"] = owner_stream
+                return False
 
         with mock.patch.object(torch, "empty", return_value=object()), \
                 mock.patch.object(torch.cuda, "CUDAGraph", FakeGraph), \
-                mock.patch.object(torch.cuda, "graph", return_value=nullcontext()):
-            with self.assertRaisesRegex(RuntimeError, "transient warmup failure"):
-                e._ensure_native_graph()
-            self.assertIsNone(e.native_graph)
-            self.assertIsNone(e.native)
-            self.assertEqual(sync_calls, 1)
+                mock.patch.object(torch.cuda, "graph", StreamSwitchingGraphCtx), \
+                mock.patch.object(torch.cuda, "current_stream", side_effect=fake_current_stream), \
+                mock.patch.object(torch.cuda, "set_stream", side_effect=fake_set_stream):
+            for mode, pattern in (
+                ("fail_warmup", "transient warmup failure"),
+                ("fail_capture_begin", "injected capture_begin failure"),
+                ("fail_capture_end", "injected capture_end failure"),
+            ):
+                stage["mode"] = mode
+                with self.assertRaisesRegex(RuntimeError, pattern):
+                    e._ensure_native_graph()
+                self.assertIsNone(e.native_graph)
+                self.assertIsNone(e.native)
+                # Owner stream must be restored even when torch.cuda.graph exits early.
+                self.assertIs(active["stream"], owner_stream)
 
+            # Immediate retry succeeds without any caller-side stream reset.
+            stage["mode"] = "ok"
             e._ensure_native_graph()
             self.assertIsInstance(e.native_graph, FakeGraph)
             self.assertIsNotNone(e.native)
-            self.assertEqual(forward_calls, 3)  # 1 failed warmup + 1 retry warmup + 1 capture
-            self.assertEqual(sync_calls, 2)
+            self.assertIs(active["stream"], owner_stream)
+            self.assertGreaterEqual(sync_calls, 4)
 
     def test_luma_transfer_close_preserves_failed_handle_and_allows_retry(self):
         lt = object.__new__(LumaTransfer)

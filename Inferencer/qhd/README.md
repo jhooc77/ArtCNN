@@ -40,7 +40,7 @@ Passing `model_path` alone automatically identifies `R16F96`, `R8F64`, or `C4F32
 - **Single-graph host transfer (`luma_io.cu` / `LumaTransfer`)**: Stages pitched host frames via AVX2 streaming copies into write-combined pinned memory, performs 1× H2D into a compact code buffer, updates dynamic per-frame `FrameParams`, runs the full model + fused encode inside a single CUDA Graph replay, and delivers output via mapped pinned memory (`R16F96`, `R8F64`, and `C4F32` 10-bit) or VRAM + 1× D2H (`C4F32` 8-bit) followed by AVX2 `copy_plane_d2h`. `LumaTransfer` serializes calls and `close()` internally so standalone callers cannot corrupt the shared staging buffer.
 - **Per-model tiling schedules (`engine.py`)**:
   - `R16F96`: Full-frame residual body (`swz=0`, 0% halo) + kept `head` buffer → single full-frame `L49` and fused `tail96`.
-  - `R8F64`: 2D shrinking-halo tiled body (`G=1` `240×428` @ 720p, `G=2` `360×384` @ 1080p, `swz=1`) targeting L2 reuse for intermediate activations via `STG.E.128` tile stores.
+  - `R8F64`: 2D shrinking-halo tiled body (`G=1` `240×428` @ 720p [`<=16 MiB` ROIs, `STG.E.128`] and `G=2` `360×384` @ 1080p [`>16 MiB` ROIs, `STG.E.EF.128`], `swz=1`).
   - `C4F32`: 1-pass L2-targeted `240×1280` @ 720p / `360×960` @ 1080p (`swz=0`) allocating two compact tile buffers and **zero full-frame feature buffers**.
 
 The `Engine` API returns reusable contiguous CUDA float32 luma planes (`Engine.run` for QHD, lazy `Engine.run_native` for arbitrary 2× dimensions including odd frames). Create and call an `Engine` on the same CUDA stream and consume or copy the output before the next call.
@@ -79,7 +79,7 @@ Across the 12 full-frame 2560×1440 anime fixture runs (`source0` 8-bit & `sourc
 - **Bitwise tile seam parity**: **`0.000e+00`** max diff between each model's default tiled/kept-head schedule and an alternative full-frame/tiled schedule across all four fixtures.
 - **Fused 4K→QHD bicubic parity** (vs resizing the same engine's `run_native` 4K output with PyTorch FP32 antialiased bicubic, `align_corners=False`, clamped to `[0, 1]`):
   - **CPU PyTorch reference**: `source0` **`158.37–158.38 dB`** (`max <= 1.79e-7`), `source1` **`150.51–150.52 dB`** (`max 2.38e-7–2.98e-7`) across all three models.
-  - **CUDA PyTorch reference**: `source0` **`152.78–152.80 dB`** (`max <= 2.38e-7`), `source1` **`144.89–144.90 dB`** (`max <= 3.58e-7`).
+  - **CUDA PyTorch reference**: `source0` **`152.78–152.80 dB`** (`max <= 2.39e-7`), `source1` **`144.89–144.90 dB`** (`max <= 3.58e-7`).
 - **Transfer & VapourSynth interface parity**: **`0 / 3,686,400`** code diffs across all 24 `model × fixture × depth` runs of `LumaTransfer` and `vs_filter.artcnn_qhd` relative to host-quantizing `Engine.run` for identical decoded input codes.
 
 | Model | `source0-1080p` PSNR | `source0-720p` PSNR | `source1-1080p` PSNR | `source1-720p` PSNR | Min SSIM¹ | 8bL / 10bL max err (`>1` px) |
