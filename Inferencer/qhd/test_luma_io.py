@@ -1,10 +1,11 @@
 """Check the native transfer against the playback code mapping, including row padding."""
+import ctypes
 import unittest
 
 import numpy as np
 import torch
 
-from .engine import _check, _load_library
+from .engine import Engine, _check, _load_cudart, _load_library
 
 
 @unittest.skipUnless(torch.cuda.is_available() and torch.cuda.get_device_capability() == (8, 9),
@@ -38,6 +39,42 @@ class LumaTransferTests(unittest.TestCase):
                 expected = np.rint(np.clip(probes, 0, 1) * span + black).astype(dtype)
                 np.testing.assert_array_equal(dst[:, :width], expected)
                 np.testing.assert_array_equal(dst[:, width:], peak)
+
+    def test_live_capture_invalidation_recovers_on_first_retry(self):
+        cudart = _load_cudart()
+        cudart.cudaPeekAtLastError.argtypes = []
+        cudart.cudaPeekAtLastError.restype = ctypes.c_int
+
+        owner = torch.cuda.Stream()
+        with torch.cuda.stream(owner):
+            luma = torch.rand((1080, 1920), device="cuda", dtype=torch.float32)
+            fresh = Engine(model="C4F32", height=1080, width=1920)
+            expected = fresh.run_native(luma).cpu().numpy()
+            del fresh
+
+            engine = Engine(model="C4F32", height=1080, width=1920)
+            orig_forward = engine._forward_native
+            calls = {"n": 0}
+
+            def invalidate_capture():
+                calls["n"] += 1
+                orig_forward()
+                if calls["n"] == 2:
+                    torch.cuda.current_stream().synchronize()
+
+            engine._forward_native = invalidate_capture
+            with self.assertRaises(Exception):
+                engine.run_native(luma)
+
+            self.assertEqual(torch.cuda.current_stream(), owner)
+            self.assertIsNone(engine.native_graph)
+            self.assertIsNone(engine.native)
+            self.assertEqual(cudart.cudaPeekAtLastError(), 0)
+
+            engine._forward_native = orig_forward
+            recovered = engine.run_native(luma).cpu().numpy()
+            np.testing.assert_array_equal(recovered, expected)
+            self.assertEqual(cudart.cudaPeekAtLastError(), 0)
 
 
 if __name__ == "__main__":

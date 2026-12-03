@@ -111,6 +111,9 @@ def _load_cudart():
     fn = lib.cudaMemcpyAsync
     fn.argtypes = [_PTR, _PTR, _SIZE, _INT, _PTR]
     fn.restype = _INT
+    if hasattr(lib, "cudaGetLastError"):
+        lib.cudaGetLastError.argtypes = []
+        lib.cudaGetLastError.restype = _INT
     _CUDART = lib
     return lib
 
@@ -200,6 +203,27 @@ def _check(status, layer):
         raise RuntimeError(f"ArtCNN CUDA launch failed at layer {layer} (CUDA error {status})")
 
 
+def _drain_capture_error(device, stream):
+    """Drain any sticky per-thread CUDA capture error left by failed capture_end()."""
+    if getattr(device, "type", None) == "cuda":
+        try:
+            # PyTorch's CUDAGraph.capture_end() can raise cudaErrorStreamCaptureInvalidated
+            # without draining torch_cuda's per-thread cudaGetLastError(); a 1-byte fill
+            # triggers C10_CUDA_KERNEL_LAUNCH_CHECK() so the immediate retry starts clean.
+            torch.empty(1, device=device, dtype=torch.uint8).zero_()
+        except Exception:
+            pass
+        if _CUDART is not None and hasattr(_CUDART, "cudaGetLastError"):
+            try:
+                _CUDART.cudaGetLastError()
+            except Exception:
+                pass
+    try:
+        stream.synchronize()
+    except Exception:
+        pass
+
+
 def _capture_graph(device, stream, body_fn):
     """Warm up and capture body_fn into a CUDAGraph, always restoring the caller's stream."""
     prev_stream = torch.cuda.current_stream(device)
@@ -211,10 +235,7 @@ def _capture_graph(device, stream, body_fn):
             body_fn()
     except Exception:
         torch.cuda.set_stream(prev_stream)
-        try:
-            stream.synchronize()
-        except Exception:
-            pass
+        _drain_capture_error(device, stream)
         raise
     finally:
         torch.cuda.set_stream(prev_stream)

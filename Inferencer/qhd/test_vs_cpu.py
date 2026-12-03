@@ -216,11 +216,19 @@ class AdapterTests(unittest.TestCase):
                 active["stream"] = owner_stream
                 return False
 
+        drain_calls = 0
+
+        def fake_drain(device, stream):
+            nonlocal drain_calls
+            drain_calls += 1
+            stream.synchronize()
+
         with mock.patch.object(torch, "empty", return_value=object()), \
                 mock.patch.object(torch.cuda, "CUDAGraph", FakeGraph), \
                 mock.patch.object(torch.cuda, "graph", StreamSwitchingGraphCtx), \
                 mock.patch.object(torch.cuda, "current_stream", side_effect=fake_current_stream), \
-                mock.patch.object(torch.cuda, "set_stream", side_effect=fake_set_stream):
+                mock.patch.object(torch.cuda, "set_stream", side_effect=fake_set_stream), \
+                mock.patch("Inferencer.qhd.engine._drain_capture_error", side_effect=fake_drain):
             for mode, pattern in (
                 ("fail_warmup", "transient warmup failure"),
                 ("fail_capture_begin", "injected capture_begin failure"),
@@ -233,6 +241,8 @@ class AdapterTests(unittest.TestCase):
                 self.assertIsNone(e.native)
                 # Owner stream must be restored even when torch.cuda.graph exits early.
                 self.assertIs(active["stream"], owner_stream)
+
+            self.assertEqual(drain_calls, 3)
 
             # Immediate retry succeeds without any caller-side stream reset.
             stage["mode"] = "ok"
