@@ -1,0 +1,305 @@
+{
+  "upstream_commit": "0837e53",
+  "gpu": "NVIDIA GeForce RTX 4070 Ti",
+  "driver": "610.88",
+  "torch": "2.10.0+cu130",
+  "binary_sha256": "a864dbbceba9c06ac4a9765704a3993aaa713f471a65dc3b084de423625f711f",
+  "gpu_frame_ms": {
+    "720": {
+      "clock_pairs": [
+        [
+          2490,
+          11251
+        ],
+        [
+          2505,
+          11251
+        ]
+      ],
+      "mean": 61.69794090588888,
+      "median": 61.93766403198242,
+      "p95": 62.82239875793457,
+      "p99": 62.957393188476566,
+      "min": 60.193790435791016,
+      "max": 63.01081466674805,
+      "wall_ms": 61.70180416665971,
+      "samples": 48,
+      "init_s": 0.19284830000106012,
+      "peak_mib": 703.88818359375
+    },
+    "1080": {
+      "clock_pairs": [
+        [
+          2505,
+          11251
+        ]
+      ],
+      "mean": 137.08447933197021,
+      "median": 136.72191619873047,
+      "p95": 139.0075897216797,
+      "p99": 142.25729614257813,
+      "min": 134.7010498046875,
+      "max": 144.58572387695312,
+      "wall_ms": 137.08935416661916,
+      "samples": 48,
+      "init_s": 0.2187590999965323,
+      "peak_mib": 1595.82958984375
+    }
+  },
+  "vapoursynth": [
+    {
+      "h": 720,
+      "bit_depth": 8,
+      "mean": 64.58594062496559,
+      "median": 64.3567000006442,
+      "p95": 65.90008499806572,
+      "n": 32
+    },
+    {
+      "h": 720,
+      "bit_depth": 10,
+      "mean": 65.19486249999318,
+      "median": 64.96159999733209,
+      "p95": 66.76922500118962,
+      "n": 32
+    },
+    {
+      "h": 1080,
+      "bit_depth": 8,
+      "mean": 141.7951656248988,
+      "median": 141.8891499961319,
+      "p95": 143.44694999526837,
+      "n": 32
+    },
+    {
+      "h": 1080,
+      "bit_depth": 10,
+      "mean": 142.3838843750218,
+      "median": 142.73284999580937,
+      "p95": 143.86775500279327,
+      "n": 32
+    }
+  ],
+  "control": {
+    "description": "Seven timed CUDA Graph replays (median ms). Identical native head/tail, differing 49 internal layers. cuDNN FP16, FP32 accumulation, explicitly pinned IMPLICIT_PRECOMP_GEMM. Excludes static input copy.",
+    "720": {
+      "custom": 60.73,
+      "cudnn": 158.06
+    },
+    "1080": {
+      "custom": 134.84,
+      "cudnn": 356.82
+    }
+  },
+  "full_frame_quality": {
+    "complete": true,
+    "requested_cases": [
+      "source0-1080p",
+      "source0-720p",
+      "source1-1080p",
+      "source1-720p"
+    ],
+    "model_sha256": "498f1295c43f5799ef5bdea14a8f5b7a68d1f99ae67fee8a8f77ec9b25ca3e8d",
+    "reference": "direct nine-tap banded FP32 cuBLAS mm/addmm",
+    "reference_resize": "4K to QHD CPU PyTorch bicubic AA, align_corners=False, clamp [0,1]",
+    "psnr_peak": 1,
+    "psnr_db_null_means_exact_match": true,
+    "band_rows": 64,
+    "cpu_golden_atol": 1e-05,
+    "tf32": false,
+    "gpu": "NVIDIA GeForce RTX 4070 Ti",
+    "torch": "2.10.0+cu130",
+    "cases": {
+      "source0-1080p": {
+        "input_sha256": "c257b2c6a5801aa15f0210ba4fa9a4f8bc69137610b699b4aae42f864f308c28",
+        "native_cuda_ms": 4848.72265625,
+        "native_wall_ms": 4848.89700000349,
+        "download_ms": 3.970800004026387,
+        "qhd_cpu_resize_ms": 7.5303999983589165,
+        "peak_cuda_allocated_bytes": 4017705472,
+        "cpu_golden_max_abs": 1.7881393432617188e-07,
+        "oracle_sha256": "daf42003829bc7264b4bfb2c868b1131f38f686473a1da9061ea5939399b8de0",
+        "candidate_sha256": "b2654e7d121233a412e82e17fa1974cf7aaa2c06b43c6e1fab4211d6fe2a0acf",
+        "candidate_outside_unit_range": 0,
+        "candidate_vs_oracle": {
+          "pixels": 3686400,
+          "max_abs": 0.00012415647506713867,
+          "p99_9_abs": 3.358721733093262e-05,
+          "rmse": 5.884069661156778e-06,
+          "psnr_db": 104.60644388654173,
+          "exact_match": false,
+          "full_10bit": {
+            "max_abs_codes": 1,
+            "p99_9_abs_codes": 1.0,
+            "rmse_codes": 0.062695008274184,
+            "different_pixels": 14490,
+            "over_one_code_pixels": 0,
+            "over_two_code_pixels": 0,
+            "over_four_code_pixels": 0
+          },
+          "limited_10bit": {
+            "max_abs_codes": 1,
+            "p99_9_abs_codes": 1.0,
+            "rmse_codes": 0.048877925992267264,
+            "different_pixels": 8807,
+            "over_one_code_pixels": 0,
+            "over_two_code_pixels": 0,
+            "over_four_code_pixels": 0
+          }
+        },
+        "candidate_max_abs_at_yx": [
+          701,
+          1356
+        ],
+        "candidate_and_oracle_values_at_max_abs": [
+          0.7519473433494568,
+          0.7518231868743896
+        ]
+      },
+      "source0-720p": {
+        "input_sha256": "a9cf179fc99c79d6d75513f444eb3fd4fb96e59a18d4631fff50283fe9456228",
+        "native_cuda_ms": 1851.0751953125,
+        "native_wall_ms": 1851.1715999993612,
+        "download_ms": 1.1272999981883913,
+        "qhd_cpu_resize_ms": 0.0045000051613897085,
+        "peak_cuda_allocated_bytes": 1798451712,
+        "cpu_golden_max_abs": 2.384185791015625e-07,
+        "oracle_sha256": "e8cc0b41c09c60b65f8c3029dcbba94073eef391da1d5611a03f01560941bf71",
+        "candidate_sha256": "6b72de5e2f2477c6df34f44eedc8eff17ad326566aa263dc60c88d4a7cfe8ae8",
+        "candidate_outside_unit_range": 0,
+        "candidate_vs_oracle": {
+          "pixels": 3686400,
+          "max_abs": 0.00013062357902526855,
+          "p99_9_abs": 4.51207160949707e-05,
+          "rmse": 8.061382765748546e-06,
+          "psnr_db": 101.87180914894213,
+          "exact_match": false,
+          "full_10bit": {
+            "max_abs_codes": 1,
+            "p99_9_abs_codes": 1.0,
+            "rmse_codes": 0.0746646873575082,
+            "different_pixels": 20551,
+            "over_one_code_pixels": 0,
+            "over_two_code_pixels": 0,
+            "over_four_code_pixels": 0
+          },
+          "limited_10bit": {
+            "max_abs_codes": 1,
+            "p99_9_abs_codes": 1.0,
+            "rmse_codes": 0.0649519052838329,
+            "different_pixels": 15552,
+            "over_one_code_pixels": 0,
+            "over_two_code_pixels": 0,
+            "over_four_code_pixels": 0
+          }
+        },
+        "candidate_max_abs_at_yx": [
+          710,
+          1403
+        ],
+        "candidate_and_oracle_values_at_max_abs": [
+          0.2521625757217407,
+          0.25203195214271545
+        ]
+      },
+      "source1-1080p": {
+        "input_sha256": "f6ec1359ce4ea1ecc319a858a26f14dea60ecce50482274f8edcd775ece3cfd9",
+        "native_cuda_ms": 4748.63671875,
+        "native_wall_ms": 4748.791499994695,
+        "download_ms": 2.41719999758061,
+        "qhd_cpu_resize_ms": 6.9221000012476,
+        "peak_cuda_allocated_bytes": 4017705472,
+        "cpu_golden_max_abs": 3.5762786865234375e-07,
+        "oracle_sha256": "05132e048e69eb433192313d0c37cd40c0e5ec6e2888dc5f7395227bcdd03fc5",
+        "candidate_sha256": "f5d99bc55c8926be94352244856e5bc70b17076befd1411057128fce73f1edb9",
+        "candidate_outside_unit_range": 0,
+        "candidate_vs_oracle": {
+          "pixels": 3686400,
+          "max_abs": 0.0002518296241760254,
+          "p99_9_abs": 7.50422477722168e-05,
+          "rmse": 1.398051922853106e-05,
+          "psnr_db": 97.08953397681618,
+          "exact_match": false,
+          "full_10bit": {
+            "max_abs_codes": 1,
+            "p99_9_abs_codes": 1.0,
+            "rmse_codes": 0.10013825078776507,
+            "different_pixels": 36966,
+            "over_one_code_pixels": 0,
+            "over_two_code_pixels": 0,
+            "over_four_code_pixels": 0
+          },
+          "limited_10bit": {
+            "max_abs_codes": 1,
+            "p99_9_abs_codes": 1.0,
+            "rmse_codes": 0.08172769562785243,
+            "different_pixels": 24623,
+            "over_one_code_pixels": 0,
+            "over_two_code_pixels": 0,
+            "over_four_code_pixels": 0
+          }
+        },
+        "candidate_max_abs_at_yx": [
+          1439,
+          466
+        ],
+        "candidate_and_oracle_values_at_max_abs": [
+          0.8511249423027039,
+          0.8513767719268799
+        ]
+      },
+      "source1-720p": {
+        "input_sha256": "55858687126251e61021bde63bda104ac6f3c7fbbabee935c3eb68ed5e42ed80",
+        "native_cuda_ms": 1847.847900390625,
+        "native_wall_ms": 1847.9456999994,
+        "download_ms": 1.211499999044463,
+        "qhd_cpu_resize_ms": 0.0035999983083456755,
+        "peak_cuda_allocated_bytes": 1798451712,
+        "cpu_golden_max_abs": 5.364418029785156e-07,
+        "oracle_sha256": "7f62c5774302b26c7cc2399ee86107de0ca495981d4d92cfe19d42024cf07c97",
+        "candidate_sha256": "4a7b6e6ca92b63b00aa5a78e4e7903226484dad3db50baf0eb0838fd4f2364c6",
+        "candidate_outside_unit_range": 0,
+        "candidate_vs_oracle": {
+          "pixels": 3686400,
+          "max_abs": 0.00031685829162597656,
+          "p99_9_abs": 9.256601333618164e-05,
+          "rmse": 1.8530870371502258e-05,
+          "psnr_db": 94.64208363880988,
+          "exact_match": false,
+          "full_10bit": {
+            "max_abs_codes": 1,
+            "p99_9_abs_codes": 1.0,
+            "rmse_codes": 0.11660736029811516,
+            "different_pixels": 50125,
+            "over_one_code_pixels": 0,
+            "over_two_code_pixels": 0,
+            "over_four_code_pixels": 0
+          },
+          "limited_10bit": {
+            "max_abs_codes": 1,
+            "p99_9_abs_codes": 1.0,
+            "rmse_codes": 0.10592013746608023,
+            "different_pixels": 41358,
+            "over_one_code_pixels": 0,
+            "over_two_code_pixels": 0,
+            "over_four_code_pixels": 0
+          }
+        },
+        "candidate_max_abs_at_yx": [
+          1439,
+          875
+        ],
+        "candidate_and_oracle_values_at_max_abs": [
+          0.8562195301055908,
+          0.8559026718139648
+        ]
+      }
+    }
+  },
+  "stress_case": {
+    "input": "17x19 checkerboard",
+    "native_output_pixels": 1292,
+    "psnr_db": 65.112,
+    "max_10bit_difference": 3
+  }
+}

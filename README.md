@@ -43,5 +43,7 @@ ArtCNN is supported by [vs-mlrt](https://github.com/AmusementClub/vs-mlrt), with
 
 Alternatively, can also run the GLSL shaders with [vs-placebo](https://github.com/sgt0/vs-placebo).
 
+For R16F96 on an RTX 4070 Ti, the [native CUDA QHD filter](Inferencer/qhd/README.md) accepts 720p and 1080p video in PotPlayer or VapourSynth.
+
 ## Examples
 ![ArtCNN Example](./Images/artcnn_examples.png "ArtCNN Example")
