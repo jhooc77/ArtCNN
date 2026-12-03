@@ -5,7 +5,8 @@ import unittest
 import numpy as np
 import vapoursynth as vs
 
-from .vs_filter import _build_filter, _luma_codes, artcnn_qhd
+from .engine import MODEL_SPECS, resolve_model_spec
+from .vs_filter import DEFAULT_MODEL, MODEL_PATHS, _build_filter, _luma_codes, _resolve_model, artcnn_qhd
 
 
 class AdapterTests(unittest.TestCase):
@@ -88,6 +89,45 @@ class AdapterTests(unittest.TestCase):
         result = _build_filter(clip, mock_write)
         with self.assertRaisesRegex(vs.Error, "progressive frames"):
             result.get_frame(0)
+
+    def test_multi_model_selection_and_validation(self):
+        self.assertEqual(DEFAULT_MODEL, "R16F96")
+        self.assertEqual(set(MODEL_PATHS), {"R16F96", "R8F64", "C4F32"})
+        self.assertEqual(set(MODEL_SPECS), {"R16F96", "R8F64", "C4F32"})
+
+        default_path, default_key = _resolve_model(None, None)
+        self.assertEqual(default_path, MODEL_PATHS["R16F96"].resolve())
+        self.assertIsNone(default_key)
+
+        for requested, canonical in (
+            ("R16F96", "R16F96"),
+            ("R8F64", "R8F64"),
+            ("C4F32", "C4F32"),
+            ("r8f64", "R8F64"),
+            (" c4f32 ", "C4F32"),
+        ):
+            with self.subTest(model=requested):
+                path, key = _resolve_model(None, requested)
+                self.assertEqual(key, canonical)
+                self.assertEqual(path, MODEL_PATHS[canonical].resolve())
+                self.assertTrue(path.is_file())
+                # SHA-256 auto-detection works both with and without explicit model=
+                resolved_path, spec, _ = resolve_model_spec(path, requested)
+                self.assertEqual(resolved_path, path)
+                self.assertEqual(spec["name"], canonical)
+                _, auto_spec, _ = resolve_model_spec(path)
+                self.assertEqual(auto_spec["name"], canonical)
+
+        # Fail-fast validation before touching CUDA
+        valid_clip = vs.core.std.BlankClip(width=1280, height=720, format=vs.YUV420P8)
+        with self.assertRaisesRegex(vs.Error, "Unsupported ArtCNN model"):
+            artcnn_qhd(valid_clip, model="INVALID")
+        with self.assertRaises(FileNotFoundError):
+            artcnn_qhd(valid_clip, model_path="nonexistent_artcnn_model.onnx")
+        with self.assertRaisesRegex(ValueError, "Unsupported ArtCNN model"):
+            resolve_model_spec(model="INVALID")
+        with self.assertRaisesRegex(ValueError, "Model mismatch"):
+            resolve_model_spec(MODEL_PATHS["R8F64"], model="R16F96")
 
 
 if __name__ == "__main__":

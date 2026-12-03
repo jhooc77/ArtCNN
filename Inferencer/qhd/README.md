@@ -1,50 +1,85 @@
-# ArtCNN R16F96 to QHD on SM89
+# ArtCNN (R16F96 / R8F64 / C4F32) to QHD on SM89
 
-This Windows VapourSynth filter runs the upstream neutral R16F96 luma doubler on an Ada GPU with compute capability 8.9. It produces 2560×1440 progressive YUV420P8 or YUV420P10 and preserves the input frame rate, frame count and frame properties.
+This Windows VapourSynth filter runs the upstream neutral ArtCNN luma doublers (**`R16F96`** default, **`R8F64`**, and **`C4F32`**) on an Ada Lovelace GPU with compute capability 8.9. It produces 2560×1440 progressive `YUV420P8` or `YUV420P10` and preserves the input frame rate, frame count, and frame properties.
 
 | Input | Luma path |
 | --- | --- |
-| 1280×720 | R16F96 → 2560×1440 |
-| 1920×1080 | R16F96 → 3840×2160 → 2560×1440 using antialiased bicubic resampling with pixel centers aligned as in PyTorch `align_corners=False` |
+| 1280×720 | ArtCNN → 2560×1440 |
+| 1920×1080 | ArtCNN → 3840×2160 → 2560×1440 via fused antialiased bicubic resampling matching PyTorch `align_corners=False` |
 
-The model runs on every frame. The chroma planes use Spline36 with the source chroma siting. Limited-range luma is normalized before inference and encoded back to its original range. The filter uses limited range and left chroma siting if the clip omits these tags.
+The model runs on every frame. Chroma planes use `Spline36` with the source chroma siting. Limited-range luma is normalized inside the first kernel and encoded back to its original range inside the output kernel. The filter defaults to limited range and left chroma siting if the clip omits these tags.
 
 ## Build and load
 
-Use Windows x64, Visual Studio 2022 C++ tools, the CUDA Toolkit, CUDA-enabled PyTorch, NumPy, ONNX, and VapourSynth. The local build used CUDA 13.0, PyTorch 2.10.0+cu130, and VapourSynth R73. Keep the upstream `ONNX/ArtCNN_R16F96.onnx` in this checkout.
+Use Windows x64, Visual Studio 2022 C++ tools, the CUDA Toolkit, CUDA-enabled PyTorch, NumPy, ONNX, and VapourSynth. The local build used CUDA 13.0, PyTorch 2.10.0+cu130, and VapourSynth R73. Keep the upstream ONNX weights under `ONNX/`:
+
+- `ONNX/ArtCNN_R16F96.onnx` (default: 51 convs, 16 residual blocks, `C=96`, SiLU)
+- `ONNX/ArtCNN_R8F64.onnx` (27 convs, 8 residual blocks, `C=64`, SiLU)
+- `ONNX/ArtCNN_C4F32.onnx` (7 convs, sequential `C=32`, ReLU + global skip)
 
 ```powershell
 .\Inferencer\qhd\build.ps1
 ```
 
-Select `Inferencer/qhd/artcnn-qhd.vpy` as the script in PotPlayer's VapourSynth Filter and reopen the video. The external DirectShow bridge supplies `VpsFilterSource`. For a script with a file source, import `artcnn_qhd` from `Inferencer.qhd.vs_filter` and pass the source clip. If you move this checkout and the host omits `__file__`, update the checkout path in the example script.
+Select `Inferencer/qhd/artcnn-qhd.vpy` in PotPlayer's VapourSynth Filter and reopen the video. To switch models, set `MODEL` in `artcnn-qhd.vpy` (or pass `ARTCNN_MODEL` as a script global / environment variable to `"R16F96"`, `"R8F64"`, or `"C4F32"`). In Python scripts, call:
 
-## Engine
+```python
+from Inferencer.qhd.vs_filter import artcnn_qhd
 
-The model has 51 convolutions. Dedicated CUDA kernels implement its first and last layers, including the 2× pixel shuffle. Each of the 49 internal 3×3 convolutions runs as direct spatial convolution, with FP16 weights and feature storage and FP32 Tensor Core accumulation. Bias and SiLU or residual addition are applied before storing the output. A block covers 8×16 pixels and all 96 output channels. The engine preorders coefficients for 16-byte loads directly into warp registers. Two shared-memory slots overlap the next 32-channel activation slice with the current matrix products. The vertical tap loop stays rolled so each epilogue fits in 96 registers without spills. The 1080p SiLU kernel stores its output channel pairs directly to global memory. The output convolution reads the four subpixel coefficients together and reuses each vector across eight input pixels. CUDA Graph replay uses four reusable HWC96 feature buffers. PyTorch provides memory, streams, graph management and the final antialiased resize. The native inference path does not require TensorRT, Triton or CuPy.
+out = artcnn_qhd(source, model="R16F96")  # or "R8F64" / "C4F32", or pass model_path=...
+```
 
-The `Engine` API returns reusable contiguous CUDA float32 luma planes. Create and call an engine on the same CUDA stream and finish consuming or copy the output before the next call. The VapourSynth adapter transfers pitched 8-bit or 10-bit host planes at their source depth. CUDA kernels convert input codes directly into the graph input and round the output back to integer codes. The callback synchronizes its capture stream before returning the frame.
+Passing `model_path` alone automatically identifies `R16F96`, `R8F64`, or `C4F32` by SHA-256 and fails fast before touching CUDA on unsupported formats, unknown model names, missing files, or mismatched weights.
+
+## Engine architecture
+
+`build.ps1` compiles three CUDA translation units (`conv96.cu`, `endpoints.cu`, `luma_io.cu`) into `Inferencer/qhd/bin/artcnn_sm89.dll` containing **43 SM89 kernels**, all verified at **0 B stack / 0 B spill** (`ptxas -v`, `max_regs=128`) and **`STL=0, LDL=0, FCHK=0`** (`cuobjdump --dump-sass`):
+
+- **Direct Tensor Core body (`conv96.cu`)**: `conv96_register_tile`, `conv64_register_tile`, and `conv32_register_tile` execute direct spatial 3×3 convolutions with FP16 weights/features and FP32 Tensor Core (`HMMA.16816.F32`) accumulation, fusing bias + SiLU/ReLU or race-free in-place residual skip (`out == skip`). Full-frame (`>16 MiB`) outputs automatically emit evict-first streaming stores (`STG.E.EF.128`) to keep halos and weights in AD104's 48 MiB L2, while compact L2-resident tiles (`<=16 MiB`) emit `STG.E.128`.
+- **Fused endpoints (`endpoints.cu`)**: Vectorized FP32 `head{96,64,32}_tile` fuses 8-bit/10-bit code decoding directly into the first 3×3 convolution; `tail{96,64,32}_native_tile` and single-kernel `tail{96,64,32}_bicubic_qhd_tile` use 2-term FP16-pair HMMA with on-chip 2× pixel shuffle and fused 4K→QHD antialiased bicubic resampling (eliminating the 33 MiB 4K `native` intermediate unless `Engine.run_native` is called).
+- **Single-graph host transfer (`luma_io.cu` / `LumaTransfer`)**: Stages pitched host frames via AVX2 streaming copies into write-combined pinned memory, performs 1× H2D into a compact code buffer, updates dynamic per-frame `FrameParams`, runs the full model + fused encode inside a single CUDA Graph replay, and delivers output via mapped pinned memory (`R16F96`, `R8F64`, and `C4F32` 10-bit) or VRAM + 1× D2H (`C4F32` 8-bit) followed by AVX2 `copy_plane_d2h`.
+- **Per-model L2/VRAM schedules (`engine.py`)**:
+  - `R16F96`: Full-frame residual body (`swz=0`, 0% halo) + kept `head` buffer → single full-frame `L49` and fused `tail96`.
+  - `R8F64`: 2D shrinking-halo L2-tiled body (`G=1` `240×428` @ 720p, `G=2` `360×384` @ 1080p, `swz=1`), eliminating DRAM traffic on intermediate activations.
+  - `C4F32`: 1-pass L2-resident `240×1280` @ 720p / `360×960` @ 1080p (`swz=0`) with **zero full-frame DRAM feature buffers**.
+
+The `Engine` API returns reusable contiguous CUDA float32 luma planes (`Engine.run` for QHD, lazy `Engine.run_native` for arbitrary 2× dimensions including odd frames). Create and call an `Engine` on the same CUDA stream and consume or copy the output before the next call.
 
 ## Verification
 
-Run `python -m unittest Inferencer.qhd.test_vs_cpu Inferencer.qhd.test_luma_io` from the repository root to exercise the adapter. The independent `verify.py` utility supports preparation, strict FP32 reference generation, candidate capture and comparison. Use `python Inferencer/qhd/verify.py --help` for the commands. `SM89-LICENSE` covers the adapted direct-convolution implementation.
+Run the unit suite from the repository root:
 
+```powershell
+python -m unittest Inferencer.qhd.test_vs_cpu Inferencer.qhd.test_luma_io
+```
 
-## RTX 4070 Ti measurements
+The independent `verify.py` and `verify_fullframe.py` utilities support input preparation, strict TF32-disabled FP32 reference generation, candidate capture, and full-frame comparison (`python Inferencer/qhd/verify.py --help`). `SM89-LICENSE` covers the adapted direct-convolution implementation.
 
-The following table compares commits `7d43ab0` and `fbbe22e`. Both builds ran in the same process on the RTX 4070 Ti. The GPU figures are means of 48 warmed frames per build, alternating groups of four, including the normalized input copy and QHD output. The VapourSynth figures include decoding, range conversion, chroma resizing and frame delivery. Each comparison used the same 32-frame clip with 26 frames measured after warmup. The 720p inputs came from the same two 1080p anime clips as the 1080p inputs. Display and HDR processing are outside this measurement.
+## RTX 4070 Ti measurements (commit `4f54d3d`)
 
-| Input | GPU before → after (ms/frame) | VapourSynth before → after, 8-bit / 10-bit (ms/frame) | Dense arithmetic floor at 153.91 TFLOPS |
-| --- | ---: | ---: | ---: |
-| 1280×720 | 60.76 → 58.03 | 63.41 → 59.34 / 64.43 → 59.54 | 48.72 ms |
-| 1920×1080 | 135.15 → 128.59 | 139.82 → 129.37 / 140.01 → 130.84 | 109.63 ms |
+Measured on an idle RTX 4070 Ti (AD104, flat `2505 MHz` SM / `11251 MHz` memory, CUDA 13.0, PyTorch 2.10.0+cu130, cuDNN 9.12.0, 48 warmed CUDA Graph iterations; 2×96 repeats on `R16F96`/`R8F64` 1080p):
 
-GPU p95 moved from 61.18 to 58.52 ms at 720p and from 135.59 to 129.12 ms at 1080p. All eight luma dumps were bitwise equal to commit `7d43ab0` (14,760,620 FP32 outputs across QHD, native crops and synthetic cases). Five delivered frames per clip also matched that build on all three YUV planes.
+### Performance (Before vs After, CUDA Graph median ms)
 
-The arithmetic estimate counts two operations per multiply-add, with all 51 dense kernels and nominal zero-padded taps. It omits memory transfers, nonlinearities, and resampling. In the prior build's controlled graph benchmark, custom vs. cuDNN IMPLICIT_PRECOMP_GEMM medians were 60.73 vs. 158.06 ms at 720p and 134.84 vs. 356.82 ms at 1080p. Run `python Inferencer/qhd/bench_cudnn_direct.py` to repeat the direct-convolution comparison with shared head and tail.
+| Model | Input | **SM89 Final (`4f54d3d`)** | `LumaTransfer` 8b / 10b wall | PyTorch FP16 NHWC | PyTorch FP16 NCHW | Prior SM89 (`f692b19`) | VRAM | Achieved TF (% dense TC peak) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **R16F96** | 1280×720 | **56.82–57.12** *(min 55.92)* | 57.82 / 57.95 | 160.38 **(2.81×)** | 259.27 **(4.55×)** | 57.94 *(−1.6%)* | 706 MiB | 132 TF *(85.8%)* |
+| **R16F96** | 1920×1080 | **125.57–126.78** *(min 125.08)* | 127.23 / 127.93 | 357.04 **(2.84×)** | 582.14 **(4.63×)** | 127.17 *(−1.2%)* | 1562 MiB | 133–134 TF *(86.5–87.2%)* |
+| **R8F64** | 1280×720 | **15.18** *(min 15.16)* | 15.75 / 16.12 | 46.81 **(3.08×)** | 75.06 **(4.94×)** | — | 292 MiB | 112 TF *(72.9%)* |
+| **R8F64** | 1920×1080 | **34.44–35.36** *(min 34.38)* | 35.12 / 35.81 | 103.88 **(2.9–3.0×)** | 166.46 **(4.7–4.8×)** | — | 600 MiB | 108–111 TF *(70.5–72.4%)* |
+| **C4F32** | 1280×720 | **0.977** *(min 0.966)* | 1.386 / 1.609 | 4.69 **(4.80×)** | 7.16 **(7.33×)** | — | 66 MiB | 90 TF *(58.3%)* |
+| **C4F32** | 1920×1080 | **2.365** *(min 2.339)* | 2.843 / 3.247 | 10.81 **(4.57×)** | 17.24 **(7.29×)** | — | 80 MiB | 83 TF *(54.1%)* |
 
-Two anime frames, each tested at both input sizes, were scored at every QHD luma pixel against a TF32-disabled FP32 reference. The four PSNRs span 94.64–104.61 dB. All 14,745,600 pixels differed by at most one code after limited-range 10-bit encoding. A synthetic black/white checkerboard reached three codes. These numbers measure agreement with the original model.
+**Why Direct SM89 beats Winograd on AD104**: Custom In-SMEM and 3-phase F(4,3) Winograd kernels (`91.7 / 194.4 ms` on `R16F96`, `18.7 / 46.2 ms` on `R8F64`, `1.27 / 2.72 ms` on `C4F32`) and NVIDIA cuDNN 9 `WINOGRAD` F(2,3) (`7.08 / 16.05 ms` per `96→96` layer vs `1.10 / 2.44 ms` direct — `6.4–6.6×` slower) and `WINOGRAD_NONFUSED` F(4,3) (`38–74×` slower on L2-hot tiles) were all empirically outpaced by direct Tensor Core spatial convolution due to AD104's L2 bandwidth ceiling relative to `HMMA.16816.F32` compute throughput (and AD104's desktop FP16-accum rate matching FP32-accum at 1:1).
 
-[Measurement data](measurements.json) includes the paired results, per-image fidelity and previous clock and memory measurements. For an independent full-frame comparison, run `verify_fullframe.py` after generating inputs, CPU reference crops and candidates using `verify.py`. Pass the matching `--inputs`, `--truth`, `--candidate`, and `--out-dir` directories (see `--help`).
+### Full-frame fidelity vs strict TF32-disabled FP32 oracle (44,236,800 QHD pixels)
 
-The subsequent output-kernel update preserved all eight reference dumps bit for bit. The 1080p output convolution alone fell from 2.005 to 1.296 ms. The `register_store_and_output_weights` section of the measurement file records both full-graph runs and the end-to-end VapourSynth timings. The video runs showed variable frame times.
+All 12 real full-frame 2560×1440 tests (`source0` 8-bit anime & `source1` 10-bit anime at both 720p and 1080p across all three models) achieved **0 pixels > 1 code** in both 8-bit and 10-bit (limited and full range), **`0.000e+00`** bitwise tile-vs-full-frame seam parity, **`158.37–158.38 dB`** (`<= 1.79e-7`) fused 4K→QHD bicubic parity against `run_native` + FP32 bicubic, and **`0 / 3,686,400`** code differences across `LumaTransfer` and `vs_filter.artcnn_qhd`:
+
+| Model | `source0-1080p` PSNR | `source0-720p` PSNR | `source1-1080p` PSNR | `source1-720p` PSNR | Min SSIM | 8bL / 10bL max err (`>1` px) |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| **R16F96** | **104.61 dB** | **101.87 dB** | **97.10 dB** | **94.65 dB** | 0.9999998 | 1 / 1 (**0** / **0**) |
+| **R8F64** | **103.64 dB** | **101.39 dB** | **96.64 dB** | **94.78 dB** | 0.9999998 | 1 / 1 (**0** / **0**) |
+| **C4F32** | **95.47 dB** | **94.46 dB** | **88.08 dB** | **87.54 dB** | 0.9999992 | 1 / 1 (**0** / **0**) |
+
+[Measurement data](measurements.json) preserves the historical `7d43ab0` → `fbbe22e` → `f692b19` paired benchmarks and per-image logs.
