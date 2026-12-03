@@ -635,13 +635,13 @@ __global__ __launch_bounds__(256, 2) void tail_native_tile_kernel(
 }
 
 // ============================================================================
-// 3. Tensor Core 2-Term HMMA.16816.F32 tail96 + Exact 4K->QHD Antialiased Bicubic
-//    16x40 QHD CTA = exact 14x32 feature pixels (4 slabs x 8 warps = 1 M=16 tile/warp!)
-//    Total SMEM: 26,112 B (2-stage A) + 13,824 B (2-term B) + 7,280 B (4K) = 47,216 B -> 2 CTAs/SM!
+// 3. Tensor Core 2-Term HMMA.16816.F32 tail{96,64,32} + Exact 4K->QHD Antialiased Bicubic
+//    24x40 QHD CTA = exact 20x32 feature pixels (5 slabs x 8 warps = 100% warp util!)
+//    Emitted static SMEM (incl. 128B alignment pad): 48,672 B (C=96) / 44,064 B (C=64) / 39,456 B (C=32) -> 2 CTAs/SM!
 // ============================================================================
 
 // Exact IEEE-754 float32 impulse weights verified 0.00e+00 vs PyTorch CPU F.interpolate
-// on both 3840->2560 and 2160->1440 (3/2 exact scale, a = -0.75 Keys cubic, antialias=True).
+// on both 3840->2560 and 2160->1440 (3/2 exact scale, a = -0.5 Catmull-Rom/Keys cubic, antialias=True).
 __device__ __forceinline__ float bicubic_aa_1d_3to2(
     const float* __restrict__ line, int stride, int q_idx, int q_dim, int n_origin) {
     constexpr float wE0 = -4.166667163e-02f;
@@ -730,7 +730,7 @@ __global__ __launch_bounds__(256, 2) void tail_bicubic_qhd_tile_kernel(
     int qy_base, int qx_base) {
     // 24x40 QHD CTA = exact 20x32 feature pixels = 5 full slabs of 4 rows x 8 warps (100% warp util!).
     // Works uniformly for C in {96, 64, 32} (G = C/32 in {3, 2, 1}, TOTAL_STEPS = 5*G).
-    // Static SMEM: <= 48,576 B (C=96) / 43,968 B (C=64) / 39,360 B (C=32) -> 2 CTAs/SM guaranteed!
+    // Emitted static SMEM (incl. 96 B 128B-alignment pad): 48,672 B (C=96) / 44,064 B (C=64) / 39,456 B (C=32) -> 2 CTAs/SM.
     static_assert(C == 96 || C == 64 || C == 32, "tail_bicubic_qhd_tile supports C=96, 64, 32");
     constexpr int G = C / 32;            // 3 (C=96), 2 (C=64), 1 (C=32)
     constexpr int KS_TOTAL = C / 16;     // 6 (C=96), 4 (C=64), 2 (C=32)
@@ -1134,6 +1134,8 @@ int launch_tail_native_tile(
     if (in_h <= 0 || in_w <= 0 || frame_h <= 0 || frame_w <= 0) return cudaErrorInvalidValue;
     if (roi_y0 < 0 || roi_y1 > frame_h || roi_y0 >= roi_y1) return cudaErrorInvalidValue;
     if (roi_x0 < 0 || roi_x1 > frame_w || roi_x0 >= roi_x1) return cudaErrorInvalidValue;
+    if (out_origin_y > roi_y0 * 2 || out_origin_x > roi_x0 * 2) return cudaErrorInvalidValue;
+    if (out_stride_elems < roi_x1 * 2 - out_origin_x) return cudaErrorInvalidValue;
 
     ensure_endpoints_attrs_once();
 
@@ -1180,6 +1182,8 @@ int launch_tail_bicubic_qhd_tile(
     if (qhd_h < 4 || qhd_w < 4) return cudaErrorInvalidValue;
     if (qhd_roi_y0 < 0 || qhd_roi_y1 > qhd_h || qhd_roi_y0 >= qhd_roi_y1) return cudaErrorInvalidValue;
     if (qhd_roi_x0 < 0 || qhd_roi_x1 > qhd_w || qhd_roi_x0 >= qhd_roi_x1) return cudaErrorInvalidValue;
+    if (out_origin_y > qhd_roi_y0 || out_origin_x > qhd_roi_x0) return cudaErrorInvalidValue;
+    if (out_stride_elems < qhd_roi_x1 - out_origin_x) return cudaErrorInvalidValue;
 
     ensure_endpoints_attrs_once();
 
@@ -1254,6 +1258,13 @@ extern "C" __declspec(dllexport) int tail96_packed(
 
 // ============================================================================
 // Exported C ABI: head{96,64,32}_tile, tail{96,64,32}_native_tile, tail{96,64,32}_bicubic_qhd_tile
+// Raw C ABI geometry preconditions:
+// - Callers must provide device/mapped allocations covering all indexed rows and columns:
+//   * head{C}_tile: input covers frame_h * in_stride_elems elements; output covers out_h * out_w * C halves.
+//   * tail{C}_native_tile: input covers in_h * in_w * C halves; output has origin (out_origin_y, out_origin_x)
+//     <= (roi_y0*2, roi_x0*2), row pitch out_stride_elems >= roi_x1*2 - out_origin_x, and >= roi_y1*2 - out_origin_y rows.
+//   * tail{C}_bicubic_qhd_tile: input covers in_h * in_w * C halves; output has origin <= (qhd_roi_y0, qhd_roi_x0),
+//     row pitch out_stride_elems >= qhd_roi_x1 - out_origin_x, and >= qhd_roi_y1 - out_origin_y rows.
 // ============================================================================
 
 #define DEFINE_ENDPOINT_EXPORTS(C)                                                                       \

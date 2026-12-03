@@ -68,13 +68,16 @@ static_assert(128 * (64 + 8) * sizeof(half) <= kSharedBytes64, "C=64 epilogue mu
 static_assert(256 * (32 + 8) * sizeof(half) <= kSharedBytes32, "C=32 epilogue must fit in activation SMEM");
 
 // Direct 3x3 C in {96, 64} Tensor Core convolution (FP16 inputs/weights, FP32 accum).
-// MODE: 0 = Bias + SiLU, 1 = Bias + Skip-Add (full-tile post-mainloop cp.async, safe for out == skip), 2 = Bias only
+// MODE: 0 = Bias + SiLU, 1 = Bias + Skip-Add (full-tile post-mainloop cp.async, safe for out == skip), 2 = Bias only.
+// Note: skip_in and out_buf intentionally omit __restrict__ so aliased in-place calls (out_buf == skip_in)
+// have well-defined C++/CUDA semantics; callers using out_buf == skip_in must pass identical skip/out geometry
+// and keep x0_in disjoint from out_buf.
 template<int CO, int MODE>
 __global__ __launch_bounds__((CO / 32) * 64, (CO == 96) ? 3 : 4) void direct_tile(
     const half* __restrict__ x0_in, int in_h, int in_w, int in_oy, int in_ox,
     const half* __restrict__ w_in, const float* __restrict__ bias,
-    const half* __restrict__ skip_in, int skip_h, int skip_w, int skip_oy, int skip_ox,
-    half* __restrict__ out_buf, int out_h, int out_w, int out_oy, int out_ox,
+    const half* skip_in, int skip_h, int skip_w, int skip_oy, int skip_ox,
+    half* out_buf, int out_h, int out_w, int out_oy, int out_ox,
     int frame_h, int frame_w,
     int roi_y0, int roi_y1, int roi_x0, int roi_x1,
     int sw_shift, int stream_out) {
@@ -279,12 +282,13 @@ __global__ __launch_bounds__((CO / 32) * 64, (CO == 96) ? 3 : 4) void direct_til
 
 // High-occupancy Direct 3x3 C=32 Tensor Core convolution (TH=8, TW=32 = 256 px/CTA, 128T, 4 CTAs/SM, 21.25 KB SMEM).
 // MODE: 0 = Bias + SiLU, 1 = Bias + Skip (L2-prefetched, safe for out == skip), 2 = Bias only, 3 = Bias + ReLU (C4F32).
+// skip_in and out_buf omit __restrict__ so aliased in-place calls (out_buf == skip_in) are well-defined.
 template<int MODE>
 __global__ __launch_bounds__(128, 4) void direct_tile_c32(
     const half* __restrict__ x0_in, int in_h, int in_w, int in_oy, int in_ox,
     const half* __restrict__ w_in, const float* __restrict__ bias,
-    const half* __restrict__ skip_in, int skip_h, int skip_w, int skip_oy, int skip_ox,
-    half* __restrict__ out_buf, int out_h, int out_w, int out_oy, int out_ox,
+    const half* skip_in, int skip_h, int skip_w, int skip_oy, int skip_ox,
+    half* out_buf, int out_h, int out_w, int out_oy, int out_ox,
     int frame_h, int frame_w,
     int roi_y0, int roi_y1, int roi_x0, int roi_x1,
     int sw_shift, int stream_out) {
@@ -503,6 +507,8 @@ int launch_conv_direct_tile(
     if (mode < 0 || mode > 2 || swizzle < 0 || swizzle > 4) return cudaErrorInvalidValue;
     if (in_h <= 0 || in_w <= 0 || out_h <= 0 || out_w <= 0 || frame_h <= 0 || frame_w <= 0)
         return cudaErrorInvalidValue;
+    // smem_pix packs the linear input pixel index into 24 bits (max 16,777,215 pixels).
+    if (static_cast<long long>(in_h) * in_w > 0x00FFFFFFLL) return cudaErrorInvalidValue;
     if (roi_y0 < 0 || roi_y1 > frame_h || roi_y0 >= roi_y1) return cudaErrorInvalidValue;
     if (roi_x0 < 0 || roi_x1 > frame_w || roi_x0 >= roi_x1) return cudaErrorInvalidValue;
 
@@ -516,8 +522,9 @@ int launch_conv_direct_tile(
     dim3 grid(1, tiles_x * group, (tiles_y + group - 1) / group);
     constexpr int kThreads = (CO / 32) * 64;
     constexpr int kSmem = (CO == 96) ? kSharedBytes96 : kSharedBytes64;
-    // Full-frame (> 16 MiB) outputs exceed 48 MiB L2 -> evict-first st.cs preserves X halo & weights in L2.
-    // Compact 2D L2-resident tiles (<= 16 MiB) -> weak st.wb retains Y hot in L2 for the next layer.
+    // Store-policy threshold: when ROI output footprint exceeds 16 MiB (e.g., full-frame planes),
+    // emit evict-first st.global.cs.v4.u32 so output writes avoid displacing input halo/weights in L2;
+    // for compact <= 16 MiB tiles, emit standard write-back STG.E.128 to favor L2 reuse.
     const int stream_out = (static_cast<long long>(roi_h) * roi_w * CO * 2 > (16LL << 20)) ? 1 : 0;
 
     if (mode == 1) {
@@ -553,6 +560,9 @@ extern "C" __declspec(dllexport) int conv96_init() {
 
 // General 2D-tile direct 3x3 C=96 Tensor Core convolution.
 // mode: 0 = bias + SiLU, 1 = bias + skip (safe for output == skip), 2 = bias only.
+// Raw C ABI preconditions: input/skip/output allocations must cover in_h*in_w*96, skip_h*skip_w*96 (mode 1),
+// and out_h*out_w*96 half elements; in_h*in_w <= 16,777,215 (24-bit smem_pix index); output must be disjoint
+// from input, and in-place output == skip requires identical skip/out extents and origins.
 extern "C" __declspec(dllexport) int conv96_register_tile(
     const half* input, int in_h, int in_w, int in_origin_y, int in_origin_x,
     const half* weights, const float* bias,
@@ -571,6 +581,7 @@ extern "C" __declspec(dllexport) int conv96_register_tile(
 
 // General 2D-tile direct 3x3 C=64 Tensor Core convolution (R8F64 body & L25 Direct).
 // mode: 0 = bias + SiLU, 1 = bias + skip (safe for output == skip), 2 = bias only.
+// Raw C ABI preconditions: same allocation, 24-bit in_h*in_w limit, and in-place skip/out rules as conv96_register_tile.
 extern "C" __declspec(dllexport) int conv64_register_tile(
     const half* input, int in_h, int in_w, int in_origin_y, int in_origin_x,
     const half* weights, const float* bias,
@@ -589,6 +600,8 @@ extern "C" __declspec(dllexport) int conv64_register_tile(
 
 // General 2D-tile direct 3x3 C=32 Tensor Core convolution (C4F32 ReLU + skip body).
 // mode: 0 = bias + SiLU, 1 = bias + skip (safe for output == skip), 2 = bias only, 3 = bias + ReLU.
+// Raw C ABI preconditions: allocations must cover in_h*in_w*32, skip_h*skip_w*32 (mode 1), and out_h*out_w*32
+// half elements; output must be disjoint from input, and output == skip requires matching skip/out geometry/origins.
 extern "C" __declspec(dllexport) int conv32_register_tile(
     const half* input, int in_h, int in_w, int in_origin_y, int in_origin_x,
     const half* weights, const float* bias,
