@@ -1,9 +1,8 @@
-"""CPU checks for the VapourSynth adapter with a reusable mock engine output."""
+"""CPU checks for VapourSynth frame routing with a mock luma writer."""
 
 import unittest
 
 import numpy as np
-import torch
 import vapoursynth as vs
 
 from .vs_filter import _build_filter, _luma_codes, artcnn_qhd
@@ -43,19 +42,16 @@ class AdapterTests(unittest.TestCase):
 
         source = core.std.ModifyFrame(base, clips=base, selector=paint)
         reference = source.resize.Spline36(2560, 1440)
-        static_output = torch.zeros((1440, 2560), dtype=torch.float32)
-        static_output[0, 5:7] = torch.tensor([-0.25, 1.25])
+        def mock_write(src, dst, black, span):
+            values = np.asarray(src)
+            self.assertEqual(values.shape, (height, width))
+            self.assertEqual(values.dtype, np.uint8 if peak == 255 else np.uint16)
+            self.assertIn((black, span), [(0, peak), (limited[0], limited[1] - limited[0])])
+            out = np.asarray(dst)
+            out[0, :5] = np.clip(values[0, :5], black, black + span)
+            out[0, 5:7] = black, black + span
 
-        def mock_run(luma):
-            self.assertEqual(luma.shape, (height, width))
-            self.assertEqual(luma.dtype, torch.float32)
-            self.assertEqual(luma.device.type, "cpu")
-            self.assertTrue(luma.is_contiguous())
-            torch.testing.assert_close(luma[0, :4], torch.tensor([0., 0., 1., 1.]))
-            static_output[0, :5].copy_(luma[0, :5])
-            return static_output
-
-        result = _build_filter(source, mock_run, torch.device("cpu"))
+        result = _build_filter(source, mock_write)
         self.assertEqual((result.width, result.height), (2560, 1440))
         self.assertEqual(result.format.id, fmt)
         self.assertEqual((result.fps, result.num_frames), (source.fps, source.num_frames))
@@ -86,10 +82,10 @@ class AdapterTests(unittest.TestCase):
         clip = vs.core.std.BlankClip(width=1280, height=720, format=vs.YUV420P8)
         clip = clip.std.SetFieldBased(2)
 
-        def mock_run(luma):
+        def mock_write(src, dst, black, span):
             self.fail("Interlaced frame reached the engine")
 
-        result = _build_filter(clip, mock_run, torch.device("cpu"))
+        result = _build_filter(clip, mock_write)
         with self.assertRaisesRegex(vs.Error, "progressive frames"):
             result.get_frame(0)
 

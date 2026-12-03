@@ -8,7 +8,7 @@ $bin = New-Item -ItemType Directory -Path (Join-Path $PSScriptRoot 'bin') -Force
 Push-Location -LiteralPath $bin.FullName
 try {
     # Build in the output directory so NVCC also puts intermediate objects here.
-    $command = 'call "{0}" >nul && "{1}" -allow-unsupported-compiler -O3 -arch=sm_89 -Xptxas=-v --shared "..\conv96.cu" "..\endpoints.cu" -o artcnn_sm89.dll 2>&1' -f $vcvars, $nvcc
+    $command = 'call "{0}" >nul && "{1}" -allow-unsupported-compiler -O3 -arch=sm_89 -Xptxas=-v --shared "..\conv96.cu" "..\endpoints.cu" "..\luma_io.cu" -o artcnn_sm89.dll 2>&1' -f $vcvars, $nvcc
     & cmd.exe /d /c $command
     if ($LASTEXITCODE -ne 0) { throw "NVCC exited with code $LASTEXITCODE" }
 } finally {

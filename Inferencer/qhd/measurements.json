@@ -3,83 +3,7 @@
   "gpu": "NVIDIA GeForce RTX 4070 Ti",
   "driver": "610.88",
   "torch": "2.10.0+cu130",
-  "binary_sha256": "a864dbbceba9c06ac4a9765704a3993aaa713f471a65dc3b084de423625f711f",
-  "gpu_frame_ms": {
-    "720": {
-      "clock_pairs": [
-        [
-          2490,
-          11251
-        ],
-        [
-          2505,
-          11251
-        ]
-      ],
-      "mean": 61.69794090588888,
-      "median": 61.93766403198242,
-      "p95": 62.82239875793457,
-      "p99": 62.957393188476566,
-      "min": 60.193790435791016,
-      "max": 63.01081466674805,
-      "wall_ms": 61.70180416665971,
-      "samples": 48,
-      "init_s": 0.19284830000106012,
-      "peak_mib": 703.88818359375
-    },
-    "1080": {
-      "clock_pairs": [
-        [
-          2505,
-          11251
-        ]
-      ],
-      "mean": 137.08447933197021,
-      "median": 136.72191619873047,
-      "p95": 139.0075897216797,
-      "p99": 142.25729614257813,
-      "min": 134.7010498046875,
-      "max": 144.58572387695312,
-      "wall_ms": 137.08935416661916,
-      "samples": 48,
-      "init_s": 0.2187590999965323,
-      "peak_mib": 1595.82958984375
-    }
-  },
-  "vapoursynth": [
-    {
-      "h": 720,
-      "bit_depth": 8,
-      "mean": 64.58594062496559,
-      "median": 64.3567000006442,
-      "p95": 65.90008499806572,
-      "n": 32
-    },
-    {
-      "h": 720,
-      "bit_depth": 10,
-      "mean": 65.19486249999318,
-      "median": 64.96159999733209,
-      "p95": 66.76922500118962,
-      "n": 32
-    },
-    {
-      "h": 1080,
-      "bit_depth": 8,
-      "mean": 141.7951656248988,
-      "median": 141.8891499961319,
-      "p95": 143.44694999526837,
-      "n": 32
-    },
-    {
-      "h": 1080,
-      "bit_depth": 10,
-      "mean": 142.3838843750218,
-      "median": 142.73284999580937,
-      "p95": 143.86775500279327,
-      "n": 32
-    }
-  ],
+  "binary_sha256": "91159797bf37403723a554ef0b08cbeb13556222a4a1ce5e1cb6a16ea2f83aac",
   "control": {
     "description": "Seven timed CUDA Graph replays (median ms). Identical native head/tail, differing 49 internal layers. cuDNN FP16, FP32 accumulation, explicitly pinned IMPLICIT_PRECOMP_GEMM. Excludes static input copy.",
     "720": {
@@ -89,7 +13,8 @@
     "1080": {
       "custom": 134.84,
       "cudnn": 356.82
-    }
+    },
+    "commit": "7d43ab0"
   },
   "full_frame_quality": {
     "complete": true,
@@ -301,5 +226,225 @@
     "native_output_pixels": 1292,
     "psnr_db": 65.112,
     "max_10bit_difference": 3
+  },
+  "previous_measurement_commit": "7d43ab0",
+  "previous_binary_sha256": "a864dbbceba9c06ac4a9765704a3993aaa713f471a65dc3b084de423625f711f",
+  "previous_gpu_frame_ms": {
+    "720": {
+      "clock_pairs": [
+        [
+          2490,
+          11251
+        ],
+        [
+          2505,
+          11251
+        ]
+      ],
+      "mean": 61.69794090588888,
+      "median": 61.93766403198242,
+      "p95": 62.82239875793457,
+      "p99": 62.957393188476566,
+      "min": 60.193790435791016,
+      "max": 63.01081466674805,
+      "wall_ms": 61.70180416665971,
+      "samples": 48,
+      "init_s": 0.19284830000106012,
+      "peak_mib": 703.88818359375
+    },
+    "1080": {
+      "clock_pairs": [
+        [
+          2505,
+          11251
+        ]
+      ],
+      "mean": 137.08447933197021,
+      "median": 136.72191619873047,
+      "p95": 139.0075897216797,
+      "p99": 142.25729614257813,
+      "min": 134.7010498046875,
+      "max": 144.58572387695312,
+      "wall_ms": 137.08935416661916,
+      "samples": 48,
+      "init_s": 0.2187590999965323,
+      "peak_mib": 1595.82958984375
+    }
+  },
+  "previous_vapoursynth": [
+    {
+      "h": 720,
+      "bit_depth": 8,
+      "mean": 64.58594062496559,
+      "median": 64.3567000006442,
+      "p95": 65.90008499806572,
+      "n": 32
+    },
+    {
+      "h": 720,
+      "bit_depth": 10,
+      "mean": 65.19486249999318,
+      "median": 64.96159999733209,
+      "p95": 66.76922500118962,
+      "n": 32
+    },
+    {
+      "h": 1080,
+      "bit_depth": 8,
+      "mean": 141.7951656248988,
+      "median": 141.8891499961319,
+      "p95": 143.44694999526837,
+      "n": 32
+    },
+    {
+      "h": 1080,
+      "bit_depth": 10,
+      "mean": 142.3838843750218,
+      "median": 142.73284999580937,
+      "p95": 143.86775500279327,
+      "n": 32
+    }
+  ],
+  "gpu_frame_ms": {
+    "720": {
+      "before": {
+        "mean": 60.761330684026085,
+        "median": 60.79948806762695,
+        "p95": 61.18102912902832
+      },
+      "after": {
+        "mean": 58.02857128779093,
+        "median": 58.038272857666016,
+        "p95": 58.52011566162109
+      }
+    },
+    "1080": {
+      "before": {
+        "mean": 135.14517498016357,
+        "median": 135.13164520263672,
+        "p95": 135.58788528442383
+      },
+      "after": {
+        "mean": 128.59224923451742,
+        "median": 128.41932678222656,
+        "p95": 129.1206962585449
+      }
+    }
+  },
+  "gpu_method": "Same GPU and process. Each engine warmed, 12 alternating groups per resolution, four timed frames per group. Includes normalized input copy and QHD luma. Before is commit 7d43ab0.",
+  "vapoursynth": [
+    {
+      "h": 720,
+      "bits": 8,
+      "after": {
+        "mean": 59.33741923077972,
+        "median": 59.319699998013675,
+        "p95": 59.94920000011916,
+        "n": 26
+      },
+      "before": {
+        "mean": 63.40951538452198,
+        "median": 63.38330000289716,
+        "p95": 63.75639999896521,
+        "n": 26
+      },
+      "sampled_frames_bitwise_equal": true
+    },
+    {
+      "h": 720,
+      "bits": 10,
+      "before": {
+        "mean": 64.43076923096669,
+        "median": 64.40289999954985,
+        "p95": 65.32267499824229,
+        "n": 26
+      },
+      "after": {
+        "mean": 59.53540384619443,
+        "median": 59.46340000082273,
+        "p95": 60.46282499846711,
+        "n": 26
+      },
+      "sampled_frames_bitwise_equal": true
+    },
+    {
+      "h": 1080,
+      "bits": 8,
+      "before": {
+        "mean": 139.82149230762914,
+        "median": 139.75605000086944,
+        "p95": 140.68512499943608,
+        "n": 26
+      },
+      "after": {
+        "mean": 129.37024615362483,
+        "median": 129.33104999683565,
+        "p95": 130.0327249991824,
+        "n": 26
+      },
+      "sampled_frames_bitwise_equal": true
+    },
+    {
+      "h": 1080,
+      "bits": 10,
+      "after": {
+        "mean": 130.8422423076431,
+        "median": 130.56945000062115,
+        "p95": 131.6262000000279,
+        "n": 26
+      },
+      "before": {
+        "mean": 140.00984615379892,
+        "median": 140.0557499982824,
+        "p95": 140.670125003453,
+        "n": 26
+      },
+      "sampled_frames_bitwise_equal": true
+    }
+  ],
+  "vapoursynth_method": "Same source, start and decoder settings for each pair. 32 frames per engine, 26 measured after warmup. Alternating order across sizes and sources. Five frames per clip compared on all three integer planes. Excludes the player renderer.",
+  "bitwise_previous": {
+    "cases": 8,
+    "pixels": 14760620,
+    "unequal_float32_patterns": 0
+  },
+  "experiments": {
+    "fold_first_two_layers": {
+      "max_qhd_limited_10bit_vs_fp32": 1,
+      "checker_psnr_change_db": -0.27,
+      "decision": "Kept separate layers and their intermediate rounding."
+    },
+    "separate_fft_stages_720p_single_silu": {
+      "direct_ms": 1.236,
+      "fft_ms": 20.808,
+      "decision": "Kept direct convolutions."
+    },
+    "register_prefetch_launch_order": {
+      "shift_720": 1,
+      "shift_1080": 0,
+      "interior_fast_path_latency_increase_percent": [
+        4.78,
+        5.32
+      ]
+    },
+    "fold_last_two_layers": {
+      "isolated_saving_ms": [
+        0.3323,
+        0.747
+      ],
+      "real_qhd_psnr_gain_db": [
+        3.05,
+        4.12
+      ],
+      "checker_max_abs": [
+        0.0024339,
+        0.00258552
+      ],
+      "impulse_max_abs": [
+        0.00035286,
+        0.00042981
+      ],
+      "decision": "Retained previous output bit patterns and peak normalized error on the two stress cases."
+    }
   }
 }

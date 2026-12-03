@@ -1,11 +1,8 @@
 """VapourSynth adapter for the ArtCNN R16F96 QHD engine."""
 
-from contextlib import nullcontext
-from functools import partial
 from pathlib import Path
 from threading import Lock
 
-import numpy as np
 import torch
 import vapoursynth as vs
 
@@ -29,13 +26,14 @@ def artcnn_qhd(clip: vs.VideoNode, model_path: str | Path = DEFAULT_MODEL_PATH) 
     if not model_path.is_file():
         raise FileNotFoundError(f"ArtCNN model not found: {model_path}")
 
-    from .engine import Engine
+    from .engine import Engine, LumaTransfer
 
     device = torch.device("cuda", torch.cuda.current_device())
     stream = torch.cuda.Stream(device=device)
     with torch.cuda.stream(stream):
         engine = Engine(model_path, clip.height, clip.width)
-    return _build_filter(clip, engine.run, device, partial(torch.cuda.stream, stream))
+        write_luma = LumaTransfer(engine, clip.format.bits_per_sample)
+    return _build_filter(clip, write_luma)
 
 
 def _luma_codes(props, bits: int) -> tuple[int, int]:
@@ -49,7 +47,7 @@ def _luma_codes(props, bits: int) -> tuple[int, int]:
     return 16 << (bits - 8), 219 << (bits - 8)
 
 
-def _build_filter(clip, run, device, stream_context=nullcontext):
+def _build_filter(clip, write_luma):
     core = vs.core
     bits = clip.format.bits_per_sample
     gray = core.std.BlankClip(
@@ -60,17 +58,9 @@ def _build_filter(clip, run, device, stream_context=nullcontext):
     def render_luma(n, f):
         source, blank = f
         black, span = _luma_codes(source.props, bits)
-        normalized = np.subtract(np.asarray(source[0]), black, dtype=np.float32, order="C")
-        normalized *= 1.0 / span
-        np.clip(normalized, 0.0, 1.0, out=normalized)
-
         out = blank.copy()
-        dst = torch.from_numpy(np.asarray(out[0]))
-        # Complete the download before releasing the engine's reusable output buffer.
-        with engine_lock, torch.inference_mode(), stream_context():
-            pred = run(torch.from_numpy(normalized).to(device))
-            pixels = pred.clamp(0.0, 1.0).mul_(span).add_(black).round_().to(dst.dtype)
-            dst.copy_(pixels, non_blocking=False)
+        with engine_lock:
+            write_luma(source[0], out[0], black, span)
         return out
 
     luma = core.std.ModifyFrame(gray, clips=[clip, gray], selector=render_luma)

@@ -25,8 +25,10 @@ def _load_library():
         raise RuntimeError(f"Build the ArtCNN kernels with build.ps1 first: {path}")
     lib = ctypes.CDLL(str(path))
     for name, args in {
+        "upload_luma": [_PTR, ctypes.c_size_t, _PTR, _PTR] + [_INT] * 5 + [_PTR],
+        "download_luma": [_PTR, _PTR, _PTR, ctypes.c_size_t] + [_INT] * 5 + [_PTR],
         "head96": [_PTR] * 4 + [_INT, _INT, _PTR],
-        "conv96": [_PTR] * 5 + [_INT] * 5 + [_PTR],
+        "conv96_register": [_PTR] * 5 + [_INT] * 5 + [_PTR],
         "tail96": [_PTR] * 4 + [_INT, _INT, _PTR],
     }.items():
         fn = getattr(lib, name)
@@ -61,8 +63,10 @@ class Engine:
         for i in range(51):
             kernel = params[f"kernel_oih_{i}"]
             if 1 <= i <= 49:
-                # Input-channel group, 3x3 tap, output channel, inner 32 input channels.
-                kernel = kernel.reshape(96, 3, 32, 3, 3).transpose(1, 3, 4, 0, 2).astype(np.float16)
+                # Pack eight FP16 coefficients for each warp lane's pair of MMA fragments.
+                # ONNX axes before splitting are [output channel, input channel, ky, kx].
+                kernel = kernel.reshape(3, 2, 2, 8, 3, 2, 2, 4, 2, 3, 3)
+                kernel = kernel.transpose(4, 9, 10, 0, 5, 1, 3, 7, 2, 6, 8).astype(np.float16, order="C")
             self.weights.append(torch.from_numpy(np.array(kernel, order="C", copy=True)).to(self.device))
             bias = params[f"const_{i * 2 + 1}"]
             self.biases.append(torch.from_numpy(bias.copy()).to(self.device))
@@ -87,8 +91,9 @@ class Engine:
 
         def conv(i, x, out, skip=None):
             skip_ptr = None if skip is None else skip.data_ptr()
-            _check(self.lib.conv96(x.data_ptr(), self.weights[i].data_ptr(), self.biases[i].data_ptr(),
-                                   skip_ptr, out.data_ptr(), h, w, 0, h, self.swizzle, stream), i)
+            status = self.lib.conv96_register(x.data_ptr(), self.weights[i].data_ptr(), self.biases[i].data_ptr(),
+                                              skip_ptr, out.data_ptr(), h, w, 0, h, self.swizzle, stream)
+            _check(status, i)
 
         source = head
         for block in range(16):
@@ -127,3 +132,37 @@ class Engine:
     def run_native(self, luma):
         self._replay(luma)
         return self.native
+
+
+class LumaTransfer:
+    """Copy pitched host code planes through the engine on its capture stream."""
+
+    def __init__(self, engine, bits):
+        self.engine = engine
+        self.dtype = {8: np.dtype("uint8"), 10: np.dtype("uint16")}[bits]
+        dtype = torch.uint8 if bits == 8 else torch.uint16
+        self.input = torch.empty_like(engine.src, dtype=dtype)
+        self.output = torch.empty_like(engine.qhd, dtype=dtype)
+
+    def __call__(self, source, destination, black, span):
+        e = self.engine
+        src, dst = np.asarray(source), np.asarray(destination)
+        size = self.dtype.itemsize
+        for plane, storage in ((src, self.input), (dst, self.output)):
+            if (plane.dtype != self.dtype or plane.shape != tuple(storage.shape)
+                    or plane.strides[1] != size or plane.strides[0] < plane.shape[1] * size):
+                raise ValueError("Expected a host luma plane matching the configured size and depth")
+        if not dst.flags.writeable:
+            raise ValueError("Expected a writable output luma plane")
+
+        with torch.cuda.stream(e.stream):
+            stream = e.stream.cuda_stream
+            try:
+                _check(e.lib.upload_luma(src.ctypes.data, src.strides[0], self.input.data_ptr(), e.src.data_ptr(),
+                                         e.width, e.height, size, black, span, stream), "input luma conversion")
+                e.graph.replay()
+                _check(e.lib.download_luma(e.qhd.data_ptr(), self.output.data_ptr(), dst.ctypes.data, dst.strides[0],
+                                           dst.shape[1], dst.shape[0], size, black, span, stream), "output luma conversion")
+            finally:
+                # The host owns the source and destination for the duration of this callback.
+                e.stream.synchronize()
