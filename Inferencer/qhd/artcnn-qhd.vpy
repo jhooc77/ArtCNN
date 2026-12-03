@@ -1,6 +1,11 @@
+import os
 import sys
 from pathlib import Path
 
+
+# Model selection: "R16F96" (default), "R8F64", or "C4F32".
+# Override here, via ARTCNN_MODEL global, or via ARTCNN_MODEL environment variable.
+MODEL = globals().get("ARTCNN_MODEL") or os.environ.get("ARTCNN_MODEL") or "R16F96"
 
 # The DirectShow VapourSynth Filter supplies VpsFilterSource.
 # PotPlayer's built-in host and standalone callers can supply video_in.
@@ -22,4 +27,4 @@ if str(repo) not in sys.path:
 from Inferencer.qhd.vs_filter import artcnn_qhd
 
 
-artcnn_qhd(source).set_output()
+artcnn_qhd(source, model=MODEL).set_output()

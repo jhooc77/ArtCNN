@@ -1,4 +1,4 @@
-"""VapourSynth adapter for the ArtCNN R16F96 QHD engine."""
+"""VapourSynth adapter for the ArtCNN SM89 QHD engine (R16F96 / R8F64 / C4F32)."""
 
 from pathlib import Path
 from threading import Lock
@@ -7,7 +7,14 @@ import torch
 import vapoursynth as vs
 
 
-DEFAULT_MODEL_PATH = Path(__file__).resolve().parents[2] / "ONNX" / "ArtCNN_R16F96.onnx"
+_ONNX_DIR = Path(__file__).resolve().parents[2] / "ONNX"
+MODEL_PATHS = {
+    "R16F96": _ONNX_DIR / "ArtCNN_R16F96.onnx",
+    "R8F64": _ONNX_DIR / "ArtCNN_R8F64.onnx",
+    "C4F32": _ONNX_DIR / "ArtCNN_C4F32.onnx",
+}
+DEFAULT_MODEL = "R16F96"
+DEFAULT_MODEL_PATH = MODEL_PATHS[DEFAULT_MODEL]
 _WIDTH, _HEIGHT = 2560, 1440
 _INPUT_SIZES = {(1280, 720), (1920, 1080)}
 _GRAY_FORMATS = {vs.YUV420P8: vs.GRAY8, vs.YUV420P10: vs.GRAY10}
@@ -15,23 +22,43 @@ _GRAY_FORMATS = {vs.YUV420P8: vs.GRAY8, vs.YUV420P10: vs.GRAY10}
 _CHROMA_SHIFTS = ((1, 0), (0, 0), (1, 1), (0, 1), (1, -1), (0, -1))
 
 
-def artcnn_qhd(clip: vs.VideoNode, model_path: str | Path = DEFAULT_MODEL_PATH) -> vs.VideoNode:
+def _resolve_model(model_path: str | Path | None, model: str | None) -> tuple[Path, str | None]:
+    model_key: str | None = None
+    if model is not None:
+        model_key = str(model).strip().upper()
+        if model_key not in MODEL_PATHS:
+            supported = ", ".join(MODEL_PATHS)
+            raise vs.Error(f"Unsupported ArtCNN model '{model}'. Expected one of: {supported}.")
+    if model_path is None:
+        resolved_key = model_key or DEFAULT_MODEL
+        path = MODEL_PATHS[resolved_key].resolve()
+    else:
+        path = Path(model_path).resolve()
+    if not path.is_file():
+        raise FileNotFoundError(f"ArtCNN model not found: {path}")
+    return path, model_key
+
+
+def artcnn_qhd(
+    clip: vs.VideoNode,
+    model_path: str | Path | None = None,
+    *,
+    model: str | None = None,
+) -> vs.VideoNode:
     """Upscale progressive 720p or 1080p YUV420P8/YUV420P10 to 2560x1440."""
     if (clip.width, clip.height) not in _INPUT_SIZES:
         raise vs.Error("ArtCNN QHD requires a constant 1280x720 or 1920x1080 input.")
     if clip.format is None or clip.format.id not in _GRAY_FORMATS:
         raise vs.Error("ArtCNN QHD requires a constant YUV420P8 or YUV420P10 input format.")
 
-    model_path = Path(model_path).resolve()
-    if not model_path.is_file():
-        raise FileNotFoundError(f"ArtCNN model not found: {model_path}")
+    resolved_path, model_key = _resolve_model(model_path, model)
 
     from .engine import Engine, LumaTransfer
 
     device = torch.device("cuda", torch.cuda.current_device())
     stream = torch.cuda.Stream(device=device)
     with torch.cuda.stream(stream):
-        engine = Engine(model_path, clip.height, clip.width)
+        engine = Engine(resolved_path, clip.height, clip.width, model=model_key)
         write_luma = LumaTransfer(engine, clip.format.bits_per_sample)
     return _build_filter(clip, write_luma)
 
