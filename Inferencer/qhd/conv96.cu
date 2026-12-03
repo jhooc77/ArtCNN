@@ -59,16 +59,16 @@ __device__ __forceinline__ float silu_fast(float x) {
 
 constexpr int kHaloPixels = 180;
 constexpr int kAStageBytes = kHaloPixels * 32 * sizeof(half);                              // 11,520 B
-constexpr int kStoreDirectSharedBytes = 2 * kAStageBytes + kHaloPixels * sizeof(uint32_t); // 23,760 B
+constexpr int kActivationSharedBytes = 2 * kAStageBytes + kHaloPixels * sizeof(uint32_t);  // 23,760 B
 constexpr int kSharedBytes96 = 128 * (96 + 8) * sizeof(half);                              // 26,624 B
-constexpr int kSharedBytes64 = kStoreDirectSharedBytes;                                    // 23,760 B
+constexpr int kSharedBytes64 = kActivationSharedBytes;                                     // 23,760 B
 constexpr int kSharedBytes32 = 340 * 32 * sizeof(half);                                    // 21,760 B
-static_assert(kStoreDirectSharedBytes <= kSharedBytes96, "C=96 activation stages must fit in epilogue SMEM");
+static_assert(kActivationSharedBytes <= kSharedBytes96, "C=96 activation stages must fit in epilogue SMEM");
 static_assert(128 * (64 + 8) * sizeof(half) <= kSharedBytes64, "C=64 epilogue must fit in activation SMEM");
 static_assert(256 * (32 + 8) * sizeof(half) <= kSharedBytes32, "C=32 epilogue must fit in activation SMEM");
 
 // Direct 3x3 C in {96, 64} Tensor Core convolution (FP16 inputs/weights, FP32 accum).
-// MODE: 0 = Bias + SiLU, 1 = Bias + Skip-Add (zero-extra-SMEM split-2 overlapped prefetch, safe for out == skip), 2 = Bias only
+// MODE: 0 = Bias + SiLU, 1 = Bias + Skip-Add (full-tile post-mainloop cp.async, safe for out == skip), 2 = Bias only
 template<int CO, int MODE>
 __global__ __launch_bounds__((CO / 32) * 64, (CO == 96) ? 3 : 4) void direct_tile(
     const half* __restrict__ x0_in, int in_h, int in_w, int in_oy, int in_ox,
@@ -79,7 +79,7 @@ __global__ __launch_bounds__((CO / 32) * 64, (CO == 96) ? 3 : 4) void direct_til
     int roi_y0, int roi_y1, int roi_x0, int roi_x1,
     int sw_shift, int stream_out) {
     static_assert(CO == 96 || CO == 64, "direct_tile supports C=96 and C=64");
-    constexpr int TH = 8, TW = 16, BK = 32;
+    constexpr int TH = 8, TW = 16, BM = 128, BK = 32;
     constexpr int NW = CO / 32;       // 3 for C=96, 2 for C=64
     constexpr int CI_BLKS = CO / BK;  // 3 for C=96, 2 for C=64
     constexpr int BT = NW * 64;       // 192 (6 warps) for C=96, 128 (4 warps) for C=64
@@ -88,10 +88,6 @@ __global__ __launch_bounds__((CO / 32) * 64, (CO == 96) ? 3 : 4) void direct_til
     constexpr int A_ITERS = (A_CHUNKS + BT - 1) / BT; // 4 for C=96, 6 for C=64
     constexpr int ROW_BYTES = 1152;
     constexpr int OUT_STRIDE = CO + 8;
-    constexpr int HALF_ELEMS = 64 * OUT_STRIDE; // 6,656 halves (13,312 B) for C=96; 4,608 halves (9,216 B) for C=64
-    // Non-overlapping dead SMEM placement during final ci slice (A_read is slot 0 for C=96, slot 1 for C=64):
-    constexpr int SKIP_H0_OFF = (CO == 96) ? HALF_ELEMS : 0;
-    constexpr int SKIP_H1_OFF = (CO == 96) ? 0 : HALF_ELEMS;
 
     extern __shared__ __align__(128) char smem_raw[];
     __half* A_smem = reinterpret_cast<__half*>(smem_raw);
@@ -143,26 +139,6 @@ __global__ __launch_bounds__((CO / 32) * 64, (CO == 96) ? 3 : 4) void direct_til
         }
     };
 
-    auto load_skip_half = [&](int half_idx, int smem_half_off, int oy_t, int ox_t) {
-        const uint32_t base_saddr = A_base + static_cast<uint32_t>(smem_half_off * sizeof(__half));
-        const int row_base = oy_t + (half_idx << 2);
-        #pragma unroll 1
-        for (int it = 0; it < 4; ++it) {
-            const int idx = tid + it * BT; // exact 64 * C8_PER_PX = 4 * BT for both C=96 & C=64
-            const int ml = idx / C8_PER_PX;
-            const int c8 = idx - ml * C8_PER_PX;
-            const int gy = row_base + (ml >> 4);
-            const int gx = ox_t + (ml & 15);
-            const int sy = gy - skip_oy;
-            const int sx = gx - skip_ox;
-            const int ok = (gy < roi_y1 && gx < roi_x1 && sy >= 0 && sy < skip_h && sx >= 0 && sx < skip_w);
-            const __half* sptr = ok
-                ? (skip_in + (static_cast<size_t>(sy) * skip_w + sx) * CO + (c8 << 3))
-                : skip_in;
-            cp_async_cg_16(base_saddr + static_cast<uint32_t>((ml * OUT_STRIDE + (c8 << 3)) * 2), sptr, ok);
-        }
-    };
-
     const int oy_base = wm * IM_TILES;
     uint32_t a_ldm_kx[3];
     #pragma unroll
@@ -193,28 +169,6 @@ __global__ __launch_bounds__((CO / 32) * 64, (CO == 96) ? 3 : 4) void direct_til
                 // Slice 0 has finished using slot 0. Prefetch slice 2 into it.
                 load_A_all(2, A_base);
                 cp_async_commit();
-            }
-        }
-        if constexpr (MODE == 1) {
-            if (ci == CI_BLKS - 1) {
-                // Overlap skip DRAM/L2 load with all 9 taps (288 HMMAs) of the final ci slice!
-                // Half 0 -> dead SMEM slot; Half 1 -> L2 cache lines (1 prefetch.global.L2 / thread).
-                const int ox_p = roi_x0 + static_cast<int>(blockIdx.y >> sw_shift) * TW;
-                const int oy_p = roi_y0 + static_cast<int>((blockIdx.z << sw_shift) | (blockIdx.y & ((1u << sw_shift) - 1u))) * TH;
-                load_skip_half(0, SKIP_H0_OFF, oy_p, ox_p);
-                cp_async_commit();
-                constexpr int kClPerRow = (TW * CO * 2) / 128; // 24 (C=96), 16 (C=64)
-                constexpr int kClHalf = 4 * kClPerRow;         // 96 (C=96), 64 (C=64)
-                if (tid < kClHalf) {
-                    const int r = tid / kClPerRow;
-                    const int cl = tid - r * kClPerRow;
-                    const int gy = oy_p + 4 + r;
-                    const int sy = gy - skip_oy;
-                    const int sx0 = ox_p - skip_ox;
-                    if (gy < roi_y1 && sy >= 0 && sy < skip_h && sx0 >= 0 && sx0 + TW <= skip_w) {
-                        prefetch_global_l2(skip_in + (static_cast<size_t>(sy) * skip_w + sx0) * CO + cl * 64);
-                    }
-                }
             }
         }
 
@@ -255,8 +209,9 @@ __global__ __launch_bounds__((CO / 32) * 64, (CO == 96) ? 3 : 4) void direct_til
         }
         if (ci + 1 < CI_BLKS) {
             cp_async_wait<0>();
-            __syncthreads();
         }
+        // Final iteration barrier hands activation SMEM cleanly to epilogue.
+        __syncthreads();
     }
 
     const int ox_tile = roi_x0 + static_cast<int>(blockIdx.y >> sw_shift) * TW;
@@ -265,116 +220,59 @@ __global__ __launch_bounds__((CO / 32) * 64, (CO == 96) ? 3 : 4) void direct_til
     __half* smem_out = reinterpret_cast<__half*>(smem_raw);
 
     if constexpr (MODE == 1) {
-        // Half 0 arrived in smem_out + SKIP_H0_OFF during final ci; sync frees A_read for Half 1!
-        cp_async_wait<0>();
-        __syncthreads();
-
-        // Issue L2-hot Half 1 cp.async into smem_out + SKIP_H1_OFF while wm==0 computes Half 0 in-place!
-        load_skip_half(1, SKIP_H1_OFF, oy_tile, ox_tile);
-        cp_async_commit();
-
-        if (wm == 0) {
-            __half* half0 = smem_out + SKIP_H0_OFF;
-            #pragma unroll
-            for (int in = 0; in < 4; ++in) {
-                const int c0 = wn * 32 + in * 8 + col_in;
-                const float b0 = __ldg(bias + c0);
-                const float b1 = __ldg(bias + c0 + 1);
-                #pragma unroll
-                for (int im = 0; im < IM_TILES; ++im) {
-                    const int r0 = im * 16 + grp, r1 = r0 + 8;
-                    const float2 s0 = __half22float2(*reinterpret_cast<const __half2*>(half0 + r0 * OUT_STRIDE + c0));
-                    const float2 s1 = __half22float2(*reinterpret_cast<const __half2*>(half0 + r1 * OUT_STRIDE + c0));
-                    *reinterpret_cast<half2*>(half0 + r0 * OUT_STRIDE + c0) =
-                        __floats2half2_rn(acc_f[im][in][0] + b0 + s0.x, acc_f[im][in][1] + b1 + s0.y);
-                    *reinterpret_cast<half2*>(half0 + r1 * OUT_STRIDE + c0) =
-                        __floats2half2_rn(acc_f[im][in][2] + b0 + s1.x, acc_f[im][in][3] + b1 + s1.y);
-                }
-            }
-        }
-        cp_async_wait<0>();
-        __syncthreads();
-
-        if (wm == 1) {
-            __half* half1 = smem_out + SKIP_H1_OFF;
-            #pragma unroll
-            for (int in = 0; in < 4; ++in) {
-                const int c0 = wn * 32 + in * 8 + col_in;
-                const float b0 = __ldg(bias + c0);
-                const float b1 = __ldg(bias + c0 + 1);
-                #pragma unroll
-                for (int im = 0; im < IM_TILES; ++im) {
-                    const int r0 = im * 16 + grp, r1 = r0 + 8;
-                    const float2 s0 = __half22float2(*reinterpret_cast<const __half2*>(half1 + r0 * OUT_STRIDE + c0));
-                    const float2 s1 = __half22float2(*reinterpret_cast<const __half2*>(half1 + r1 * OUT_STRIDE + c0));
-                    *reinterpret_cast<half2*>(half1 + r0 * OUT_STRIDE + c0) =
-                        __floats2half2_rn(acc_f[im][in][0] + b0 + s0.x, acc_f[im][in][1] + b1 + s0.y);
-                    *reinterpret_cast<half2*>(half1 + r1 * OUT_STRIDE + c0) =
-                        __floats2half2_rn(acc_f[im][in][2] + b0 + s1.x, acc_f[im][in][3] + b1 + s1.y);
-                }
-            }
-        }
-        __syncthreads();
-
-        // Both halves of skip are fully consumed before ANY output write -> 100% safe for out_buf == skip_in!
-        const __half* src_h0 = smem_out + SKIP_H0_OFF;
-        const __half* src_h1 = smem_out + SKIP_H1_OFF;
-        #pragma unroll
-        for (int it = 0; it < 4; ++it) {
-            const int idx = tid + it * BT;
-            const int ml = idx / C8_PER_PX;
-            const int c8 = idx - ml * C8_PER_PX;
-            const int lx = ml & 15;
-            const int gx = ox_tile + lx;
-            const int dx = gx - out_ox;
-            if (gx < roi_x1 && dx >= 0 && dx < out_w) {
-                const int gy0 = oy_tile + (ml >> 4);
-                const int dy0 = gy0 - out_oy;
-                if (gy0 < roi_y1 && dy0 >= 0 && dy0 < out_h) {
-                    const uint4 v0 = *reinterpret_cast<const uint4*>(src_h0 + ml * OUT_STRIDE + (c8 << 3));
-                    store_u4(out_buf + (static_cast<size_t>(dy0) * out_w + dx) * CO + (c8 << 3), v0, stream_out);
-                }
-                const int gy1 = gy0 + 4;
-                const int dy1 = gy1 - out_oy;
-                if (gy1 < roi_y1 && dy1 >= 0 && dy1 < out_h) {
-                    const uint4 v1 = *reinterpret_cast<const uint4*>(src_h1 + ml * OUT_STRIDE + (c8 << 3));
-                    store_u4(out_buf + (static_cast<size_t>(dy1) * out_w + dx) * CO + (c8 << 3), v1, stream_out);
-                }
-            }
-        }
-    } else {
-        __syncthreads();
-        constexpr int BM = 128;
-        constexpr bool USE_SILU = (MODE == 0);
-        #pragma unroll
-        for (int in = 0; in < 4; ++in) {
-            const int c0 = wn * 32 + in * 8 + col_in;
-            const float b0 = __ldg(bias + c0);
-            const float b1 = __ldg(bias + c0 + 1);
-            #pragma unroll
-            for (int im = 0; im < IM_TILES; ++im) {
-                const int r0 = (oy_base + im) * 16 + grp, r1 = r0 + 8;
-                float v0 = acc_f[im][in][0] + b0, v1 = acc_f[im][in][1] + b1;
-                float v2 = acc_f[im][in][2] + b0, v3 = acc_f[im][in][3] + b1;
-                if constexpr (USE_SILU) {
-                    v0 = silu_fast(v0); v1 = silu_fast(v1);
-                    v2 = silu_fast(v2); v3 = silu_fast(v3);
-                }
-                *reinterpret_cast<half2*>(smem_out + r0 * OUT_STRIDE + c0) = __floats2half2_rn(v0, v1);
-                *reinterpret_cast<half2*>(smem_out + r1 * OUT_STRIDE + c0) = __floats2half2_rn(v2, v3);
-            }
-        }
-        __syncthreads();
-
-        #pragma unroll
+        // Pointwise full-tile skip load completes before any output write -> 100% safe for out_buf == skip_in.
+        const uint32_t out_saddr = smem_u32(smem_out);
+        #pragma unroll 1
         for (int idx = tid; idx < BM * C8_PER_PX; idx += BT) {
             const int m = idx / C8_PER_PX, c8 = idx % C8_PER_PX;
             const int gy = oy_tile + (m >> 4), gx = ox_tile + (m & 15);
-            const int dy = gy - out_oy, dx = gx - out_ox;
-            if (gy < roi_y1 && gx < roi_x1 && dy >= 0 && dy < out_h && dx >= 0 && dx < out_w) {
-                const uint4 v = *reinterpret_cast<const uint4*>(smem_out + m * OUT_STRIDE + (c8 << 3));
-                store_u4(out_buf + (static_cast<size_t>(dy) * out_w + dx) * CO + (c8 << 3), v, stream_out);
+            const int sy = gy - skip_oy, sx = gx - skip_ox;
+            const int ok = (gy < roi_y1 && gx < roi_x1 && sy >= 0 && sy < skip_h && sx >= 0 && sx < skip_w);
+            const __half* sptr = ok
+                ? (skip_in + (static_cast<size_t>(sy) * skip_w + sx) * CO + (c8 << 3))
+                : skip_in;
+            cp_async_cg_16(out_saddr + static_cast<uint32_t>((m * OUT_STRIDE + (c8 << 3)) * 2), sptr, ok);
+        }
+        cp_async_commit();
+        cp_async_wait<0>();
+        __syncthreads();
+    }
+
+    constexpr bool SKIP = (MODE == 1);
+    constexpr bool USE_SILU = (MODE == 0);
+    #pragma unroll
+    for (int in = 0; in < 4; ++in) {
+        const int c0 = wn * 32 + in * 8 + col_in;
+        const float b0 = __ldg(bias + c0);
+        const float b1 = __ldg(bias + c0 + 1);
+        #pragma unroll
+        for (int im = 0; im < IM_TILES; ++im) {
+            const int r0 = (oy_base + im) * 16 + grp, r1 = r0 + 8;
+            float v0 = acc_f[im][in][0] + b0, v1 = acc_f[im][in][1] + b1;
+            float v2 = acc_f[im][in][2] + b0, v3 = acc_f[im][in][3] + b1;
+            if constexpr (SKIP) {
+                const float2 s0 = __half22float2(*reinterpret_cast<const __half2*>(smem_out + r0 * OUT_STRIDE + c0));
+                const float2 s1 = __half22float2(*reinterpret_cast<const __half2*>(smem_out + r1 * OUT_STRIDE + c0));
+                v0 += s0.x; v1 += s0.y; v2 += s1.x; v3 += s1.y;
             }
+            if constexpr (USE_SILU) {
+                v0 = silu_fast(v0); v1 = silu_fast(v1);
+                v2 = silu_fast(v2); v3 = silu_fast(v3);
+            }
+            *reinterpret_cast<half2*>(smem_out + r0 * OUT_STRIDE + c0) = __floats2half2_rn(v0, v1);
+            *reinterpret_cast<half2*>(smem_out + r1 * OUT_STRIDE + c0) = __floats2half2_rn(v2, v3);
+        }
+    }
+    __syncthreads();
+
+    #pragma unroll
+    for (int idx = tid; idx < BM * C8_PER_PX; idx += BT) {
+        const int m = idx / C8_PER_PX, c8 = idx % C8_PER_PX;
+        const int gy = oy_tile + (m >> 4), gx = ox_tile + (m & 15);
+        const int dy = gy - out_oy, dx = gx - out_ox;
+        if (gy < roi_y1 && gx < roi_x1 && dy >= 0 && dy < out_h && dx >= 0 && dx < out_w) {
+            const uint4 v = *reinterpret_cast<const uint4*>(smem_out + m * OUT_STRIDE + (c8 << 3));
+            store_u4(out_buf + (static_cast<size_t>(dy) * out_w + dx) * CO + (c8 << 3), v, stream_out);
         }
     }
 }
@@ -391,7 +289,7 @@ __global__ __launch_bounds__(128, 4) void direct_tile_c32(
     int roi_y0, int roi_y1, int roi_x0, int roi_x1,
     int sw_shift, int stream_out) {
     constexpr int CO = 32, BK = 32, BT = 128;
-    constexpr int TH = 8, TW = 32, BM = TH * TW;          // 256 pixels/CTA
+    constexpr int TH = 8, TW = 32;                        // 256 pixels/CTA
     constexpr int HALO_H = TH + 2, HALO_W = TW + 2;       // 10 x 34 = 340 halo pixels
     constexpr int HALO_PX = HALO_H * HALO_W;              // 340
     constexpr int A_CHUNKS = HALO_PX * 4;                 // 1,360 uint4s (21,760 B)
@@ -436,7 +334,6 @@ __global__ __launch_bounds__(128, 4) void direct_tile_c32(
 
     if constexpr (MODE == 1) {
         // 256 px * 64 B = 16,384 B = exact 128 cache lines (1 prefetch.global.L2 per thread!)
-        // Hidden behind both A cp.async and all 9 taps (288 HMMAs)!
         const int r = tid >> 4;
         const int cl = tid & 15;
         const int gy = oy_tile + r;
@@ -508,7 +405,7 @@ __global__ __launch_bounds__(128, 4) void direct_tile_c32(
 
     __half* smem_out = reinterpret_cast<__half*>(smem_raw);
     if constexpr (MODE == 1) {
-        // Skip is already L2-hot; load all 256 px into smem_out before any write (safe for out == skip).
+        // Load all 256 px of skip into smem_out before any write (safe for out == skip).
         const uint32_t out_saddr = smem_u32(smem_out);
         #pragma unroll 2
         for (int it = 0; it < 8; ++it) {
@@ -569,153 +466,6 @@ __global__ __launch_bounds__(128, 4) void direct_tile_c32(
     }
 }
 
-// Dedicated full-frame aligned SiLU direct-store kernel (exact 23,760 B SMEM, L1-coalesced stores, 0B spill).
-// Requires W_DIM % 16 == 0 and (y_out_hi - y_out_lo) % 8 == 0 (e.g., 1920x1080).
-__global__ __launch_bounds__(192, 3) void direct_full_silu_store(
-    const half* __restrict__ x0_in, const half* __restrict__ w_in, const float* __restrict__ bias,
-    half* __restrict__ out_band, int W_DIM, int y_in_valid_hi, int y_out_lo, int y_out_hi, int sw_shift) {
-    constexpr int TH = 8, TW = 16, BK = 32, CO = 96, BT = 192;
-    constexpr int W_HALO = 18, IM_TILES = 4, A_CHUNKS = 720, A_ITERS = 4;
-    constexpr int ROW_BYTES = 1152;
-    extern __shared__ __align__(128) char smem_raw[];
-    __half* A_smem = reinterpret_cast<__half*>(smem_raw);
-    uint32_t* smem_pix = reinterpret_cast<uint32_t*>(smem_raw + 2 * kAStageBytes);
-
-    const int tid = threadIdx.x, warp_id = tid >> 5, lane = tid & 31;
-    const int wm = warp_id / 3, wn = warp_id % 3;
-
-    {
-        const int ox_tile0 = static_cast<int>(blockIdx.y >> sw_shift) * TW;
-        const int oy_tile0 = y_out_lo + static_cast<int>((blockIdx.z << sw_shift) | (blockIdx.y & ((1u << sw_shift) - 1u))) * TH;
-        if (oy_tile0 >= y_out_hi) return;
-        for (int p = tid; p < kHaloPixels; p += BT) {
-            const uint32_t up = static_cast<uint32_t>(p);
-            const uint32_t hy = (up * 3641u) >> 16, hx = up - hy * 18u;
-            const int iy = oy_tile0 + static_cast<int>(hy) - 1, ix = ox_tile0 + static_cast<int>(hx) - 1;
-            const bool ok = (iy >= 0 && iy < y_in_valid_hi && ix >= 0 && ix < W_DIM);
-            const uint32_t hxsw = (hx >> 1) & 3u;
-            smem_pix[p] = ok
-                ? ((hxsw << 24) | static_cast<uint32_t>(iy * W_DIM + ix))
-                : (0x80000000u | (hxsw << 24));
-        }
-    }
-    __syncthreads();
-
-    const uint32_t A_base = smem_u32(A_smem);
-    const uint4* w_base = reinterpret_cast<const uint4*>(w_in);
-    int w_idx = wn * 128 + lane;
-
-    auto load_A_all = [&](int ci, uint32_t stage) {
-        const int c_off = ci * BK + (tid & 3) * 8;
-        #pragma unroll 2
-        for (int it = 0; it < A_ITERS; ++it) {
-            const int idx = tid + it * BT;
-            if (idx < A_CHUNKS) {
-                const int p = idx >> 2;
-                const uint32_t pk = smem_pix[p];
-                const int valid = (static_cast<int32_t>(pk) >= 0);
-                const int32_t pix0 = static_cast<int32_t>(pk & 0x00FFFFFFu);
-                const uint32_t soff = static_cast<uint32_t>((p * BK + ((tid & 3) ^ static_cast<int>((pk >> 24) & 3u)) * 8) * sizeof(__half));
-                const __half* src = valid ? (x0_in + static_cast<size_t>(pix0) * CO + c_off) : x0_in;
-                cp_async_cg_16(stage + soff, src, valid);
-            }
-        }
-    };
-
-    const int oy_base = wm * IM_TILES;
-    uint32_t a_ldm_kx[3];
-    #pragma unroll
-    for (int kx = 0; kx < 3; ++kx) {
-        const int hx = (lane & 15) + kx;
-        a_ldm_kx[kx] = static_cast<uint32_t>(((oy_base * W_HALO + hx) * BK + ((lane >> 4) ^ ((hx >> 1) & 3)) * 8) * sizeof(__half));
-    }
-    load_A_all(0, A_base);
-    cp_async_commit();
-    load_A_all(1, A_base + kAStageBytes);
-    cp_async_commit();
-    cp_async_wait<1>();
-    __syncthreads();
-
-    float acc_f[IM_TILES][4][4];
-    #pragma unroll
-    for (int im = 0; im < IM_TILES; ++im)
-        #pragma unroll
-        for (int in = 0; in < 4; ++in)
-            acc_f[im][in][0] = acc_f[im][in][1] = acc_f[im][in][2] = acc_f[im][in][3] = 0.0f;
-
-    #pragma unroll 1
-    for (int ci = 0; ci < 3; ++ci) {
-        const uint32_t A_read = A_base + (ci & 1) * kAStageBytes;
-        if (ci == 1) {
-            load_A_all(2, A_base);
-            cp_async_commit();
-        }
-        #pragma unroll 1
-        for (int ky = 0; ky < 3; ++ky) {
-            #pragma unroll
-            for (int kx = 0; kx < 3; ++kx) {
-                const uint32_t aks0 = A_read + a_ldm_kx[kx] + static_cast<uint32_t>(ky * ROW_BYTES);
-                const uint32_t aks1 = A_read + (a_ldm_kx[kx] ^ 32u) + static_cast<uint32_t>(ky * ROW_BYTES);
-                uint32_t af[2][4];
-                ldmatrix_x4(af[0][0], af[0][1], af[0][2], af[0][3], aks0);
-                #pragma unroll
-                for (int ks = 0; ks < 2; ++ks) {
-                    const uint32_t aks = ks ? aks1 : aks0;
-                    const uint4 first = __ldg(w_base + w_idx + ks * 64);
-                    const uint4 second = __ldg(w_base + w_idx + ks * 64 + 32);
-                    const uint32_t bf[4][2] = {
-                        {first.x, first.y}, {first.z, first.w},
-                        {second.x, second.y}, {second.z, second.w},
-                    };
-                    #pragma unroll
-                    for (int im = 0; im < 4; ++im) {
-                        const int c = im & 1, n = c ^ 1;
-                        if (im + 1 < 4)
-                            ldmatrix_x4(af[n][0], af[n][1], af[n][2], af[n][3], aks + static_cast<uint32_t>((im + 1) * ROW_BYTES));
-                        else if (ks == 0)
-                            ldmatrix_x4(af[0][0], af[0][1], af[0][2], af[0][3], aks1);
-                        #pragma unroll
-                        for (int in = 0; in < 4; ++in) {
-                            mma_m16n8k16_f32(acc_f[im][in][0], acc_f[im][in][1], acc_f[im][in][2], acc_f[im][in][3],
-                                             af[c][0], af[c][1], af[c][2], af[c][3], bf[in][0], bf[in][1]);
-                        }
-                    }
-                }
-                w_idx += 3 * 128;
-            }
-        }
-        if (ci < 2) {
-            cp_async_wait<0>();
-            __syncthreads();
-        }
-    }
-
-    // Prevent ptxas from hoisting epilogue pointers into the 96-reg HMMA mainloop.
-    asm volatile("" : "+l"(out_band), "+l"(bias));
-    const int ox_tile = static_cast<int>(blockIdx.y >> sw_shift) * TW;
-    const int oy_tile = y_out_lo + static_cast<int>((blockIdx.z << sw_shift) | (blockIdx.y & ((1u << sw_shift) - 1u))) * TH;
-    const int grp = lane >> 2, col_in = (lane & 3) * 2;
-    const int c_base = wn * 32 + col_in;
-    const size_t row_stride = static_cast<size_t>(W_DIM) * CO;
-    half* base_out = out_band + (static_cast<size_t>(oy_tile + oy_base) * W_DIM + (ox_tile + grp)) * CO + c_base;
-    const float* bias_ptr = bias + c_base;
-    #pragma unroll
-    for (int in = 0; in < 4; ++in) {
-        const float b0 = __ldg(bias_ptr + in * 8);
-        const float b1 = __ldg(bias_ptr + in * 8 + 1);
-        #pragma unroll
-        for (int im = 0; im < IM_TILES; ++im) {
-            const half2 first = __floats2half2_rn(
-                silu_fast(acc_f[im][in][0] + b0), silu_fast(acc_f[im][in][1] + b1));
-            const half2 second = __floats2half2_rn(
-                silu_fast(acc_f[im][in][2] + b0), silu_fast(acc_f[im][in][3] + b1));
-            half* dst = base_out + (static_cast<size_t>(im) * row_stride + in * 8);
-            *reinterpret_cast<half2*>(dst) = first;
-            *reinterpret_cast<half2*>(dst + 8 * CO) = second;
-        }
-    }
-}
-
 cudaError_t configure_conv96_carveout() {
     auto cfg = [](const void* fn) -> cudaError_t {
         return cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
@@ -731,7 +481,6 @@ cudaError_t configure_conv96_carveout() {
     if ((err = cfg((const void*)direct_tile_c32<1>)) != cudaSuccess) return err;
     if ((err = cfg((const void*)direct_tile_c32<2>)) != cudaSuccess) return err;
     if ((err = cfg((const void*)direct_tile_c32<3>)) != cudaSuccess) return err;
-    if ((err = cfg((const void*)direct_full_silu_store)) != cudaSuccess) return err;
     return cudaSuccess;
 }
 
@@ -768,7 +517,7 @@ int launch_conv_direct_tile(
     constexpr int kThreads = (CO / 32) * 64;
     constexpr int kSmem = (CO == 96) ? kSharedBytes96 : kSharedBytes64;
     // Full-frame (> 16 MiB) outputs exceed 48 MiB L2 -> evict-first st.cs preserves X halo & weights in L2.
-    // Compact 2D L2-resident tiles (<= 16 MiB) -> st.cg retains Y hot in L2 for the next layer.
+    // Compact 2D L2-resident tiles (<= 16 MiB) -> weak st.wb retains Y hot in L2 for the next layer.
     const int stream_out = (static_cast<long long>(roi_h) * roi_w * CO * 2 > (16LL << 20)) ? 1 : 0;
 
     if (mode == 1) {
@@ -785,21 +534,6 @@ int launch_conv_direct_tile(
             nullptr, 0, 0, 0, 0,
             output, out_h, out_w, out_origin_y, out_origin_x,
             frame_h, frame_w, roi_y0, roi_y1, roi_x0, roi_x1, swizzle, stream_out);
-    } else if constexpr (CO == 96) {
-        if (frame_w >= 1920 && (frame_w & 15) == 0 && (roi_h & 7) == 0
-            && roi_x0 == 0 && roi_x1 == frame_w
-            && in_w == frame_w && in_h == frame_h && in_origin_y == 0 && in_origin_x == 0
-            && out_w == frame_w && out_h == frame_h && out_origin_y == 0 && out_origin_x == 0) {
-            direct_full_silu_store<<<grid, 192, kStoreDirectSharedBytes, stream>>>(
-                input, weights, bias, output, frame_w, frame_h, roi_y0, roi_y1, swizzle);
-        } else {
-            direct_tile<96, 0><<<grid, 192, kSharedBytes96, stream>>>(
-                input, in_h, in_w, in_origin_y, in_origin_x,
-                weights, bias,
-                nullptr, 0, 0, 0, 0,
-                output, out_h, out_w, out_origin_y, out_origin_x,
-                frame_h, frame_w, roi_y0, roi_y1, roi_x0, roi_x1, swizzle, stream_out);
-        }
     } else {
         direct_tile<CO, 0><<<grid, kThreads, kSmem, stream>>>(
             input, in_h, in_w, in_origin_y, in_origin_x,
