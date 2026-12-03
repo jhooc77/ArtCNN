@@ -96,8 +96,9 @@ class AdapterTests(unittest.TestCase):
 
     def test_multi_model_selection_and_validation(self):
         self.assertEqual(DEFAULT_MODEL, "R16F96")
-        self.assertEqual(set(MODEL_PATHS), {"R16F96", "R8F64", "C4F32"})
-        self.assertEqual(set(MODEL_SPECS), {"R16F96", "R8F64", "C4F32"})
+        expected_models = {"R16F96", "R8F64", "C4F32", "C4F32_DN", "C4F32_DS"}
+        self.assertEqual(set(MODEL_PATHS), expected_models)
+        self.assertEqual(set(MODEL_SPECS), expected_models)
 
         default_path, default_key = _resolve_model(None, None)
         self.assertEqual(default_path, MODEL_PATHS["R16F96"].resolve())
@@ -107,8 +108,11 @@ class AdapterTests(unittest.TestCase):
             ("R16F96", "R16F96"),
             ("R8F64", "R8F64"),
             ("C4F32", "C4F32"),
+            ("C4F32_DN", "C4F32_DN"),
+            ("C4F32_DS", "C4F32_DS"),
             ("r8f64", "R8F64"),
-            (" c4f32 ", "C4F32"),
+            (" c4f32_ds ", "C4F32_DS"),
+            ("c4f32_dn", "C4F32_DN"),
         ):
             with self.subTest(model=requested):
                 path, key = _resolve_model(None, requested)
@@ -147,6 +151,8 @@ class AdapterTests(unittest.TestCase):
                 artcnn_qhd(valid_clip, model_path="nonexistent_artcnn_model.onnx")
             with self.assertRaisesRegex(ValueError, "Model mismatch"):
                 artcnn_qhd(valid_clip, model_path=MODEL_PATHS["C4F32"], model="R8F64")
+            with self.assertRaisesRegex(ValueError, "Model mismatch"):
+                artcnn_qhd(valid_clip, model_path=MODEL_PATHS["C4F32_DS"], model="C4F32")
             with self.assertRaisesRegex(ValueError, "Unsupported ArtCNN ONNX weights"):
                 artcnn_qhd(valid_clip, model_path=Path(__file__))
             with self.assertRaisesRegex(ValueError, "group_blocks"):

@@ -79,6 +79,40 @@ MODEL_SPECS = {
         "use_mapped_out_8bit": False,
         "use_mapped_out_10bit": True,
     },
+    "C4F32_DN": {
+        "name": "C4F32_DN",
+        "filename": "ArtCNN_C4F32_DN.onnx",
+        "sha256": "5e11a24929cfec6b5e917e8407b92df180fc3ab813eae576832258c77a1d3ff4",
+        "channels": 32,
+        "num_convs": 7,
+        "blocks": 0,
+        "act": "relu",
+        "group_blocks_720p": 0,
+        "group_blocks_1080p": 0,
+        "tile_720p": (240, 1280),
+        "tile_1080p": (360, 960),
+        "swizzle_720p": 0,
+        "swizzle_1080p": 0,
+        "use_mapped_out_8bit": False,
+        "use_mapped_out_10bit": True,
+    },
+    "C4F32_DS": {
+        "name": "C4F32_DS",
+        "filename": "ArtCNN_C4F32_DS.onnx",
+        "sha256": "44b9e9bb2e5c3846f52cf354792a20b736554c39837561741fc17aec01046d85",
+        "channels": 32,
+        "num_convs": 7,
+        "blocks": 0,
+        "act": "relu",
+        "group_blocks_720p": 0,
+        "group_blocks_1080p": 0,
+        "tile_720p": (240, 1280),
+        "tile_1080p": (360, 960),
+        "swizzle_720p": 0,
+        "swizzle_1080p": 0,
+        "use_mapped_out_8bit": False,
+        "use_mapped_out_10bit": True,
+    },
 }
 _SHA_TO_MODEL = {spec["sha256"]: name for name, spec in MODEL_SPECS.items()}
 _MODEL_SHA = MODEL_SPECS["R16F96"]["sha256"]
@@ -264,9 +298,10 @@ def resolve_model_spec(model_path=None, model=None):
     sha = hashlib.sha256(weights_bytes).hexdigest()
     detected = _SHA_TO_MODEL.get(sha)
     if detected is None:
+        supported = ", ".join(MODEL_SPECS)
         raise ValueError(
             f"Unsupported ArtCNN ONNX weights ({path.name}, sha256={sha[:12]}...); "
-            f"expected upstream ArtCNN R16F96, R8F64, or C4F32"
+            f"expected upstream ArtCNN {supported}"
         )
     if model_key is not None and detected != model_key:
         raise ValueError(

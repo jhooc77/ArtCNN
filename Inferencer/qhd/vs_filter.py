@@ -1,4 +1,4 @@
-"""VapourSynth adapter for the ArtCNN SM89 QHD engine (R16F96 / R8F64 / C4F32)."""
+"""VapourSynth adapter for the ArtCNN SM89 QHD engine (R16F96 / R8F64 / C4F32 / C4F32_DN / C4F32_DS)."""
 
 from pathlib import Path
 from threading import Lock
@@ -12,6 +12,8 @@ MODEL_PATHS = {
     "R16F96": _ONNX_DIR / "ArtCNN_R16F96.onnx",
     "R8F64": _ONNX_DIR / "ArtCNN_R8F64.onnx",
     "C4F32": _ONNX_DIR / "ArtCNN_C4F32.onnx",
+    "C4F32_DN": _ONNX_DIR / "ArtCNN_C4F32_DN.onnx",
+    "C4F32_DS": _ONNX_DIR / "ArtCNN_C4F32_DS.onnx",
 }
 DEFAULT_MODEL = "R16F96"
 DEFAULT_MODEL_PATH = MODEL_PATHS[DEFAULT_MODEL]

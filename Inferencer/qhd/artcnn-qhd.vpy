@@ -3,7 +3,7 @@ import sys
 from pathlib import Path
 
 
-# Model selection: "R16F96" (default), "R8F64", or "C4F32".
+# Model selection: "R16F96" (default), "R8F64", "C4F32", "C4F32_DN", or "C4F32_DS".
 # Override here, via ARTCNN_MODEL global, or via ARTCNN_MODEL environment variable.
 MODEL = globals().get("ARTCNN_MODEL") or os.environ.get("ARTCNN_MODEL") or "R16F96"
 

@@ -1,6 +1,6 @@
-# ArtCNN (R16F96 / R8F64 / C4F32) to QHD on SM89
+# ArtCNN (R16F96 / R8F64 / C4F32 / C4F32_DN / C4F32_DS) to QHD on SM89
 
-This Windows VapourSynth filter runs the upstream neutral ArtCNN luma doublers (**`R16F96`** default, **`R8F64`**, and **`C4F32`**) on an Ada Lovelace GPU with compute capability 8.9. It produces 2560×1440 progressive `YUV420P8` or `YUV420P10` and preserves the input frame rate, frame count, and frame properties.
+This Windows VapourSynth filter runs upstream ArtCNN luma doublers (**`R16F96`** default, **`R8F64`**, **`C4F32`**, **`C4F32_DN`** Denoise, and **`C4F32_DS`** Denoise + Sharpen) on an Ada Lovelace GPU with compute capability 8.9. It produces 2560×1440 progressive `YUV420P8` or `YUV420P10` and preserves the input frame rate, frame count, and frame properties.
 
 | Input | Luma path |
 | --- | --- |
@@ -13,23 +13,25 @@ The model runs on every frame. Chroma planes use `Spline36` with the source chro
 
 Use Windows x64, Visual Studio 2022 C++ tools, the CUDA Toolkit, CUDA-enabled PyTorch, NumPy, ONNX, and VapourSynth. The local build used CUDA 13.0, PyTorch 2.10.0+cu130, and VapourSynth R73. Keep the upstream ONNX weights under `ONNX/`:
 
-- `ONNX/ArtCNN_R16F96.onnx` (default: 51 convs, 16 residual blocks, `C=96`, SiLU)
-- `ONNX/ArtCNN_R8F64.onnx` (27 convs, 8 residual blocks, `C=64`, SiLU)
-- `ONNX/ArtCNN_C4F32.onnx` (7 convs, sequential `C=32`, ReLU + global skip)
+- `ONNX/ArtCNN_R16F96.onnx` (default: 51 convs, 16 residual blocks, `C=96`, SiLU, neutral)
+- `ONNX/ArtCNN_R8F64.onnx` (27 convs, 8 residual blocks, `C=64`, SiLU, neutral)
+- `ONNX/ArtCNN_C4F32.onnx` (7 convs, sequential `C=32`, ReLU + global skip, neutral)
+- `ONNX/ArtCNN_C4F32_DN.onnx` (7 convs, `C=32`, Denoise)
+- `ONNX/ArtCNN_C4F32_DS.onnx` (7 convs, `C=32`, Denoise + Sharpen)
 
 ```powershell
 .\Inferencer\qhd\build.ps1
 ```
 
-Select `Inferencer/qhd/artcnn-qhd.vpy` in PotPlayer's VapourSynth Filter and reopen the video. To switch models, set `MODEL` in `artcnn-qhd.vpy` (or pass `ARTCNN_MODEL` as a script global / environment variable to `"R16F96"`, `"R8F64"`, or `"C4F32"`). In Python scripts, call:
+Select `Inferencer/qhd/artcnn-qhd.vpy` in PotPlayer's VapourSynth Filter and reopen the video. To switch models, set `MODEL` in `artcnn-qhd.vpy` (or pass `ARTCNN_MODEL` as a script global / environment variable to `"R16F96"`, `"R8F64"`, `"C4F32"`, `"C4F32_DN"`, or `"C4F32_DS"`). In Python scripts, call:
 
 ```python
 from Inferencer.qhd.vs_filter import artcnn_qhd
 
-out = artcnn_qhd(source, model="R16F96")  # or "R8F64" / "C4F32", or pass model_path=...
+out = artcnn_qhd(source, model="R16F96")  # or "R8F64", "C4F32", "C4F32_DN", "C4F32_DS", or model_path=...
 ```
 
-Passing `model_path` alone automatically identifies `R16F96`, `R8F64`, or `C4F32` by SHA-256 and fails fast before touching CUDA on unsupported formats, unknown model names, missing files, or mismatched weights.
+Passing `model_path` alone automatically identifies any registered model by SHA-256 and fails fast before touching CUDA on unsupported formats, unknown model names, missing files, or mismatched weights.
 
 ## Engine architecture
 
@@ -41,7 +43,7 @@ Passing `model_path` alone automatically identifies `R16F96`, `R8F64`, or `C4F32
 - **Per-model tiling schedules (`engine.py`)**:
   - `R16F96`: Full-frame residual body (`swz=0`, 0% halo) + kept `head` buffer → single full-frame `L49` and fused `tail96`.
   - `R8F64`: 2D shrinking-halo tiled body (`G=1` `240×428` @ 720p [`<=16 MiB` ROIs, `STG.E.128`] and `G=2` `360×384` @ 1080p [`>16 MiB` ROIs, `STG.E.EF.128`], `swz=1`).
-  - `C4F32`: 1-pass L2-targeted `240×1280` @ 720p / `360×960` @ 1080p (`swz=0`) allocating two compact tile buffers and **zero full-frame feature buffers**.
+  - `C4F32` / `C4F32_DN` / `C4F32_DS`: 1-pass L2-targeted `240×1280` @ 720p / `360×960` @ 1080p (`swz=0`) allocating two compact tile buffers and **zero full-frame feature buffers** (`C4F32_DN` and `C4F32_DS` share the identical 7-conv `C=32` topology and SM89 throughput as `C4F32`).
 
 The `Engine` API returns reusable contiguous CUDA float32 luma planes (`Engine.run` for QHD, lazy `Engine.run_native` for arbitrary 2× dimensions including odd frames). Create and call an `Engine` on the same CUDA stream and consume or copy the output before the next call.
 
