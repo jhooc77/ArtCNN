@@ -39,7 +39,7 @@ constexpr int kAStageBytes = kHaloPixels * 32 * sizeof(half);
 constexpr int kSharedBytes = 128 * (96 + 8) * sizeof(half);
 static_assert(2 * kAStageBytes + kHaloPixels * sizeof(uint32_t) <= kSharedBytes, "Activation stages must fit in epilogue shared memory");
 
-template<bool SKIP>
+template<bool SKIP, bool StoreDirect = false>
 __global__ __launch_bounds__(192, 3) void direct(
     const half* __restrict__ x0_in, const half* __restrict__ w_in, const float* bias,
     const half* __restrict__ skip_in, half* __restrict__ out_band,
@@ -207,10 +207,23 @@ __global__ __launch_bounds__(192, 3) void direct(
                 v0 = silu(v0); v1 = silu(v1);
                 v2 = silu(v2); v3 = silu(v3);
             }
-            *reinterpret_cast<__half2*>(smem_out + r0 * OUT_STRIDE + c0) = __floats2half2_rn(v0, v1);
-            *reinterpret_cast<__half2*>(smem_out + r1 * OUT_STRIDE + c0) = __floats2half2_rn(v2, v3);
+            const half2 first = __floats2half2_rn(v0, v1);
+            const half2 second = __floats2half2_rn(v2, v3);
+            if constexpr (StoreDirect) {
+                // MMA rows correspond to the two 8-pixel halves of this scanline.
+                const int x = ox_tile + grp, y = oy_tile + oy_base + im;
+                const size_t index = (static_cast<size_t>(y) * W_DIM + x) * CO + c0;
+                if (y < y_out_hi && x < W_DIM)
+                    *reinterpret_cast<half2*>(out_band + index) = first;
+                if (y < y_out_hi && x + 8 < W_DIM)
+                    *reinterpret_cast<half2*>(out_band + index + 8 * CO) = second;
+            } else {
+                *reinterpret_cast<half2*>(smem_out + r0 * OUT_STRIDE + c0) = first;
+                *reinterpret_cast<half2*>(smem_out + r1 * OUT_STRIDE + c0) = second;
+            }
         }
     }
+    if constexpr (StoreDirect) return;
     __syncthreads();
 
     #pragma unroll
@@ -235,6 +248,9 @@ extern "C" __declspec(dllexport) int conv96_register(
     if (skip != nullptr) {
         direct<true><<<grid,192,kSharedBytes,stream>>>(
             input, weights, bias, skip, output, width, height, first_row, end_row, swizzle);
+    } else if (width == 1920 && height == 1080) {
+        direct<false, true><<<grid,192,kSharedBytes,stream>>>(
+            input, weights, bias, nullptr, output, width, height, first_row, end_row, swizzle);
     } else {
         direct<false><<<grid,192,kSharedBytes,stream>>>(
             input, weights, bias, nullptr, output, width, height, first_row, end_row, swizzle);

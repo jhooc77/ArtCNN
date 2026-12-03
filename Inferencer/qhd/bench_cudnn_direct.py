@@ -94,6 +94,8 @@ class Controlled:
                 wdtype = bdtype = np.float16
             else:
                 wdtype = bdtype = np.float32
+            if i == 50:
+                w0 = engine._pack_tail(w0)
             self.weights.append(torch.from_numpy(w0.astype(wdtype, order="C")).cuda())
             self.biases.append(torch.from_numpy(b0.astype(bdtype)).cuda())
 
@@ -133,7 +135,7 @@ class Controlled:
             self.layer(i+2, tmp2, dest, skip=src)
             src = dest
         self.layer(49, src, tmp1, skip=head)
-        status = self.lib.tail96(tmp1.data_ptr(), self.weights[50].data_ptr(), self.biases[50].data_ptr(),
+        status = self.lib.tail96_packed(tmp1.data_ptr(), self.weights[50].data_ptr(), self.biases[50].data_ptr(),
                                  self.native.data_ptr(), self.h, self.w, stream)
         if status:
             raise RuntimeError(f"tail96 returned {status}")

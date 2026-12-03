@@ -17,14 +17,11 @@ constexpr int kHeadGroups = 2;
 constexpr int kHeadThreads = kHeadGroups * kChannels;
 constexpr int kHeadTileWidth = kHeadGroups * kHeadPixels;
 
-constexpr int kTailPixels = 4;
+constexpr int kTailPixels = 8;
 constexpr int kTailWarpsX = 4;
 constexpr int kTailTileHeight = 2;
 constexpr int kTailThreads = kTailWarpsX * kTailTileHeight * kWarp;
 constexpr int kTailTileWidth = kTailWarpsX * kTailPixels;
-// Padding reduces bank conflicts when transposing the OIHW weights into shared memory.
-constexpr int kWeightStride = kChannels + 4;
-
 __device__ __forceinline__ float as_float(float value) {
     return value;
 }
@@ -105,83 +102,77 @@ __global__ void head_kernel(
     }
 }
 
-__global__ void tail_kernel(
-    const half* __restrict__ input, const float* __restrict__ weights,
+__global__ __launch_bounds__(kTailThreads, 3) void tail_kernel(
+    const half* __restrict__ input, const float4* __restrict__ weights,
     const float* __restrict__ bias, float* __restrict__ output,
     int height, int width, int tiles_x) {
-    __shared__ float filters[kPhases][kTaps][kWeightStride];
-    for (int index = threadIdx.x; index < kPhases * kChannels * kTaps; index += kTailThreads) {
-        const int phase = index / (kChannels * kTaps);
-        const int channel = index / kTaps % kChannels;
-        const int tap = index % kTaps;
-        filters[phase][tap][channel] = weights[index];
-    }
-    __syncthreads();
-
-    const int tile = blockIdx.x;
     const int warp = threadIdx.x / kWarp;
     const int lane = threadIdx.x % kWarp;
-    const int x = (tile % tiles_x) * kTailTileWidth + (warp % kTailWarpsX) * kTailPixels;
+    const int tile = blockIdx.x;
+    const int x = ((tile % tiles_x) * kTailWarpsX + warp % kTailWarpsX) * kTailPixels;
     const int y = (tile / tiles_x) * kTailTileHeight + warp / kTailWarpsX;
     if (x >= width || y >= height) {
         return;
     }
 
-    // Each warp shares weights and overlapping input samples across four adjacent pixels.
-    float accum[kPhases][kTailPixels] = {};
+    float accum[4][kTailPixels] = {};
     #pragma unroll 1
-    for (int channel = lane; channel < kChannels; channel += kWarp) {
+    for (int group = 0; group < kChannels / kWarp; ++group) {
+        const int channel = group * kWarp + lane;
         #pragma unroll
-        for (int ky = 0; ky < kFilter; ++ky) {
+        for (int ky = 0; ky < 3; ++ky) {
             float samples[kTailPixels + 2];
             load_patch_row<kTailPixels, kChannels>(input, y + (ky - 1), x, channel, height, width, samples);
             #pragma unroll
-            for (int phase = 0; phase < kPhases; ++phase) {
-                const float left = filters[phase][ky * kFilter][channel];
-                const float middle = filters[phase][ky * kFilter + 1][channel];
-                const float right = filters[phase][ky * kFilter + 2][channel];
+            for (int kx = 0; kx < 3; ++kx) {
+                const float4 taps = __ldg(weights + ((group * 3 + ky) * 3 + kx) * kWarp + lane);
                 #pragma unroll
-                for (int pixel = 0; pixel < kTailPixels; ++pixel) {
-                    accum[phase][pixel] = fmaf(samples[pixel], left, accum[phase][pixel]);
-                    accum[phase][pixel] = fmaf(samples[pixel + 1], middle, accum[phase][pixel]);
-                    accum[phase][pixel] = fmaf(samples[pixel + 2], right, accum[phase][pixel]);
+                for (int p = 0; p < kTailPixels; ++p) {
+                    const float sample = samples[p + kx];
+                    accum[0][p] = fmaf(sample, taps.x, accum[0][p]);
+                    accum[1][p] = fmaf(sample, taps.y, accum[1][p]);
+                    accum[2][p] = fmaf(sample, taps.z, accum[2][p]);
+                    accum[3][p] = fmaf(sample, taps.w, accum[3][p]);
                 }
             }
         }
     }
 
-    // All lanes receive the channel sums. The first eight lanes store adjacent DCR columns.
     #pragma unroll
-    for (int phase = 0; phase < kPhases; ++phase) {
+    for (int phase = 0; phase < 4; ++phase) {
         #pragma unroll
-        for (int pixel = 0; pixel < kTailPixels; ++pixel) {
-            float value = accum[phase][pixel];
+        for (int p = 0; p < kTailPixels; ++p) {
+            float value = accum[phase][p];
             #pragma unroll
-            for (int offset = kWarp / 2; offset > 0; offset /= 2) {
+            for (int offset = 16; offset > 0; offset /= 2) {
                 value += __shfl_xor_sync(0xffffffffu, value, offset);
             }
-            accum[phase][pixel] = value;
+            accum[phase][p] = value;
         }
     }
 
-    const int pixel = lane / 2;
-    if (pixel < kTailPixels && pixel < width - x) {
-        const int dx = lane % 2;
-        float top = 0.0f;
-        float bottom = 0.0f;
-        #pragma unroll
-        for (int i = 0; i < kTailPixels; ++i) {
-            if (i == pixel) {
-                top = dx ? accum[1][i] : accum[0][i];
-                bottom = dx ? accum[3][i] : accum[2][i];
+    // Use the stock writer lane even for the second set of four pixels.
+    // This preserves the reduction operands seen by each emitted phase.
+    const int local_pixel = lane / 2;
+    const int dx = lane % 2;
+    const std::size_t row_stride = static_cast<std::size_t>(width) * 2;
+    #pragma unroll
+    for (int base = 0; base < kTailPixels; base += 4) {
+        if (local_pixel < 4 && base + local_pixel < width - x) {
+            float top = 0.0f;
+            float bottom = 0.0f;
+            #pragma unroll
+            for (int p = 0; p < 4; ++p) {
+                if (p == local_pixel) {
+                    top = dx ? accum[1][base + p] : accum[0][base + p];
+                    bottom = dx ? accum[3][base + p] : accum[2][base + p];
+                }
             }
+            float* dst = output + (static_cast<std::size_t>(y) * 2) * row_stride
+                + static_cast<std::size_t>(x) * 2 + base * 2 + lane;
+            dst[0] = clamp_unit(top + bias[dx]);
+            dst[row_stride] = clamp_unit(bottom + bias[2 + dx]);
         }
-
-        const std::size_t row_stride = static_cast<std::size_t>(width) * 2;
-        float* destination = output + (static_cast<std::size_t>(y) * 2) * row_stride
-            + static_cast<std::size_t>(x) * 2 + lane;
-        destination[0] = clamp_unit(top + bias[dx]);
-        destination[row_stride] = clamp_unit(bottom + bias[2 + dx]);
     }
 }
 
@@ -208,10 +199,11 @@ extern "C" __declspec(dllexport) int head96(
     return cudaGetLastError();
 }
 
-extern "C" __declspec(dllexport) int tail96(
+extern "C" __declspec(dllexport) int tail96_packed(
     const half* input, const float* weights, const float* bias, float* output,
     int height, int width, cudaStream_t stream) {
-    if (!input || !weights || !bias || !output || height <= 0 || width <= 0) {
+    if (!input || !weights || !bias || !output || height <= 0 || width <= 0
+        || reinterpret_cast<std::size_t>(weights) % alignof(float4) != 0) {
         return cudaErrorInvalidValue;
     }
 
@@ -221,6 +213,6 @@ extern "C" __declspec(dllexport) int tail96(
         return cudaErrorInvalidConfiguration;
     }
     tail_kernel<<<static_cast<int>(blocks), kTailThreads, 0, stream>>>(
-        input, weights, bias, output, height, width, tiles_x);
+        input, reinterpret_cast<const float4*>(weights), bias, output, height, width, tiles_x);
     return cudaGetLastError();
 }

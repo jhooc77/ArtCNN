@@ -3,7 +3,7 @@
   "gpu": "NVIDIA GeForce RTX 4070 Ti",
   "driver": "610.88",
   "torch": "2.10.0+cu130",
-  "binary_sha256": "91159797bf37403723a554ef0b08cbeb13556222a4a1ce5e1cb6a16ea2f83aac",
+  "binary_sha256": "03284d56a5ffe6e178fc4b69ce0326449272790afc009027ff5dde15a2b73daa",
   "control": {
     "description": "Seven timed CUDA Graph replays (median ms). Identical native head/tail, differing 49 internal layers. cuDNN FP16, FP32 accumulation, explicitly pinned IMPLICIT_PRECOMP_GEMM. Excludes static input copy.",
     "720": {
@@ -445,6 +445,156 @@
         0.00042981
       ],
       "decision": "Retained previous output bit patterns and peak normalized error on the two stress cases."
+    }
+  },
+  "fbbe22e_binary_sha256": "91159797bf37403723a554ef0b08cbeb13556222a4a1ce5e1cb6a16ea2f83aac",
+  "register_store_and_output_weights": {
+    "baseline_commit": "fbbe22e",
+    "paired_graph_gpu_ms": {
+      "720": {
+        "before": {
+          "mean": 61.64715212583542,
+          "median": 57.59078407287598,
+          "p95": 75.05013694763184,
+          "n": 64
+        },
+        "after": {
+          "mean": 61.245935916900635,
+          "median": 57.4202880859375,
+          "p95": 74.46266708374023,
+          "n": 64
+        }
+      },
+      "1080": {
+        "before": {
+          "mean": 132.40937650203705,
+          "median": 127.79929733276367,
+          "p95": 165.03275070190426,
+          "n": 64
+        },
+        "after": {
+          "mean": 130.572816491127,
+          "median": 125.8818588256836,
+          "p95": 159.33947525024413,
+          "n": 64
+        }
+      }
+    },
+    "paired_graph_method": "64 frames per engine and input size; alternating which version goes first after warmup. GPU input copy, native model and QHD resize included.",
+    "independent_graph_ms": {
+      "720": {
+        "before": {
+          "mean": 57.95893065134684,
+          "median": 58.02035331726074,
+          "p95": 58.34859447479248,
+          "n": 48
+        },
+        "after": {
+          "mean": 57.77223149935404,
+          "median": 57.80428886413574,
+          "p95": 58.2394775390625,
+          "n": 48
+        }
+      },
+      "1080": {
+        "before": {
+          "mean": 131.48553911844888,
+          "median": 128.7278823852539,
+          "p95": 150.79997329711915,
+          "n": 48
+        },
+        "after": {
+          "mean": 132.35030825932822,
+          "median": 126.7957763671875,
+          "p95": 166.17267608642578,
+          "n": 48
+        }
+      }
+    },
+    "vapoursynth": [
+      {
+        "h": 720,
+        "bits": 8,
+        "after": {
+          "mean": 62.43686538465017,
+          "median": 59.05364999853191,
+          "p95": 77.1089749996463,
+          "n": 26
+        },
+        "before": {
+          "mean": 58.52644999993992,
+          "median": 58.51954999525333,
+          "p95": 59.2141749948496,
+          "n": 26
+        },
+        "sampled_frames_bitwise_equal": true
+      },
+      {
+        "h": 720,
+        "bits": 10,
+        "before": {
+          "mean": 65.83860769219777,
+          "median": 60.465250000561355,
+          "p95": 80.43992500097374,
+          "n": 26
+        },
+        "after": {
+          "mean": 64.49959615369713,
+          "median": 59.4551499998488,
+          "p95": 78.76787500208593,
+          "n": 26
+        },
+        "sampled_frames_bitwise_equal": true
+      },
+      {
+        "h": 1080,
+        "bits": 8,
+        "before": {
+          "mean": 137.66478846166416,
+          "median": 131.94949999888195,
+          "p95": 157.3018500002945,
+          "n": 26
+        },
+        "after": {
+          "mean": 137.67421153841917,
+          "median": 128.22950000190758,
+          "p95": 164.05930000109947,
+          "n": 26
+        },
+        "sampled_frames_bitwise_equal": true
+      },
+      {
+        "h": 1080,
+        "bits": 10,
+        "after": {
+          "mean": 137.00595769226382,
+          "median": 128.38824999926146,
+          "p95": 165.8998500006419,
+          "n": 26
+        },
+        "before": {
+          "mean": 129.34471923066528,
+          "median": 129.2479000003368,
+          "p95": 130.0279250008316,
+          "n": 26
+        },
+        "sampled_frames_bitwise_equal": true
+      }
+    ],
+    "isolated_tail_median_ms": {
+      "720": [
+        0.9021,
+        0.5996
+      ],
+      "1080": [
+        2.005,
+        1.2964
+      ]
+    },
+    "bitwise_comparison": {
+      "cases": 8,
+      "pixels": 14760620,
+      "different": 0
     }
   }
 }

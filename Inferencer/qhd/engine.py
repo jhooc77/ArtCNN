@@ -29,7 +29,7 @@ def _load_library():
         "download_luma": [_PTR, _PTR, _PTR, ctypes.c_size_t] + [_INT] * 5 + [_PTR],
         "head96": [_PTR] * 4 + [_INT, _INT, _PTR],
         "conv96_register": [_PTR] * 5 + [_INT] * 5 + [_PTR],
-        "tail96": [_PTR] * 4 + [_INT, _INT, _PTR],
+        "tail96_packed": [_PTR] * 4 + [_INT, _INT, _PTR],
     }.items():
         fn = getattr(lib, name)
         fn.argtypes = args
@@ -40,6 +40,11 @@ def _load_library():
 def _check(status, layer):
     if status:
         raise RuntimeError(f"ArtCNN CUDA launch failed at layer {layer} (CUDA error {status})")
+
+
+def _pack_tail(kernel):
+    # Adjacent FP32 values drive the four subpixel phases for one channel and tap.
+    return kernel.reshape(4, 3, 32, 3, 3).transpose(1, 3, 4, 2, 0)
 
 
 class Engine:
@@ -67,6 +72,8 @@ class Engine:
                 # ONNX axes before splitting are [output channel, input channel, ky, kx].
                 kernel = kernel.reshape(3, 2, 2, 8, 3, 2, 2, 4, 2, 3, 3)
                 kernel = kernel.transpose(4, 9, 10, 0, 5, 1, 3, 7, 2, 6, 8).astype(np.float16, order="C")
+            elif i == 50:
+                kernel = _pack_tail(kernel)
             self.weights.append(torch.from_numpy(np.array(kernel, order="C", copy=True)).to(self.device))
             bias = params[f"const_{i * 2 + 1}"]
             self.biases.append(torch.from_numpy(bias.copy()).to(self.device))
@@ -106,7 +113,7 @@ class Engine:
             source = dest
 
         conv(49, source, temp, head)
-        _check(self.lib.tail96(temp.data_ptr(), self.weights[50].data_ptr(), self.biases[50].data_ptr(),
+        _check(self.lib.tail96_packed(temp.data_ptr(), self.weights[50].data_ptr(), self.biases[50].data_ptr(),
                                self.native.data_ptr(), h, w, stream), 50)
         if (h, w) == (1080, 1920):
             self.qhd = F.interpolate(self.native[None, None], size=(1440, 2560), mode="bicubic",
