@@ -1,11 +1,16 @@
 """CPU checks for VapourSynth frame routing with a mock luma writer."""
 
+from contextlib import nullcontext
+from pathlib import Path
+import threading
 import unittest
+from unittest import mock
 
 import numpy as np
+import torch
 import vapoursynth as vs
 
-from .engine import MODEL_SPECS, resolve_model_spec
+from .engine import Engine, LumaTransfer, MODEL_SPECS, resolve_model_spec
 from .vs_filter import DEFAULT_MODEL, MODEL_PATHS, _build_filter, _luma_codes, _resolve_model, artcnn_qhd
 
 
@@ -128,6 +133,116 @@ class AdapterTests(unittest.TestCase):
             resolve_model_spec(model="INVALID")
         with self.assertRaisesRegex(ValueError, "Model mismatch"):
             resolve_model_spec(MODEL_PATHS["R8F64"], model="R16F96")
+
+    def test_public_filter_and_engine_fail_fast_before_cuda(self):
+        valid_clip = vs.core.std.BlankClip(width=1280, height=720, format=vs.YUV420P8)
+
+        def fail_cuda(*args, **kwargs):
+            self.fail("CUDA was touched before validating inputs and weights")
+
+        with mock.patch.object(torch.cuda, "current_device", side_effect=fail_cuda), \
+                mock.patch.object(torch.cuda, "Stream", side_effect=fail_cuda):
+            with self.assertRaisesRegex(vs.Error, "Unsupported ArtCNN model"):
+                artcnn_qhd(valid_clip, model="INVALID")
+            with self.assertRaises(FileNotFoundError):
+                artcnn_qhd(valid_clip, model_path="nonexistent_artcnn_model.onnx")
+            with self.assertRaisesRegex(ValueError, "Model mismatch"):
+                artcnn_qhd(valid_clip, model_path=MODEL_PATHS["C4F32"], model="R8F64")
+            with self.assertRaisesRegex(ValueError, "Unsupported ArtCNN ONNX weights"):
+                artcnn_qhd(valid_clip, model_path=Path(__file__))
+            with self.assertRaisesRegex(ValueError, "group_blocks"):
+                Engine(MODEL_PATHS["R16F96"], 1080, 1920, group_blocks=3)
+            with self.assertRaisesRegex(ValueError, "swizzle"):
+                Engine(MODEL_PATHS["R16F96"], 1080, 1920, swizzle=9)
+
+    def test_lazy_native_graph_recovers_after_failed_warmup(self):
+        e = object.__new__(Engine)
+        e.height = 1080
+        e.width = 1920
+        e.device = torch.device("cpu")
+        e.native = None
+        e.native_graph = None
+
+        sync_calls = 0
+
+        class FakeStream:
+            def synchronize(self):
+                nonlocal sync_calls
+                sync_calls += 1
+
+        e.stream = FakeStream()
+        forward_calls = 0
+
+        def flaky_forward():
+            nonlocal forward_calls
+            forward_calls += 1
+            if forward_calls == 1:
+                raise RuntimeError("transient warmup failure")
+
+        e._forward_native = flaky_forward
+
+        class FakeGraph:
+            pass
+
+        with mock.patch.object(torch, "empty", return_value=object()), \
+                mock.patch.object(torch.cuda, "CUDAGraph", FakeGraph), \
+                mock.patch.object(torch.cuda, "graph", return_value=nullcontext()):
+            with self.assertRaisesRegex(RuntimeError, "transient warmup failure"):
+                e._ensure_native_graph()
+            self.assertIsNone(e.native_graph)
+            self.assertIsNone(e.native)
+            self.assertEqual(sync_calls, 1)
+
+            e._ensure_native_graph()
+            self.assertIsInstance(e.native_graph, FakeGraph)
+            self.assertIsNotNone(e.native)
+            self.assertEqual(forward_calls, 3)  # 1 failed warmup + 1 retry warmup + 1 capture
+            self.assertEqual(sync_calls, 2)
+
+    def test_luma_transfer_close_preserves_failed_handle_and_allows_retry(self):
+        lt = object.__new__(LumaTransfer)
+        lt._lock = threading.Lock()
+        lt._h_in, lt._dp_in = 101, 201
+        lt._h_out, lt._dp_out = 102, 202
+        lt._h_params, lt._dp_params = 103, 203
+        lt.graph = object()
+
+        freed = []
+        fail_once = {"102": True}
+
+        class FakeLib:
+            def luma_free_pinned(self, ptr):
+                freed.append(ptr)
+                if ptr == 102 and fail_once["102"]:
+                    fail_once["102"] = False
+                    return 700
+                return 0
+
+        class FakeEngine:
+            lib = FakeLib()
+
+        lt.engine = FakeEngine()
+
+        with self.assertRaisesRegex(RuntimeError, "luma_free_pinned failed.*700"):
+            lt.close()
+        self.assertIsNone(lt._h_in)
+        self.assertEqual(lt._h_out, 102)
+        self.assertIsNone(lt._h_params)
+
+        # Retry frees the preserved handle cleanly and is idempotent afterward.
+        lt.close()
+        self.assertIsNone(lt._h_out)
+        lt.close()
+        self.assertEqual(freed, [101, 102, 103, 102])
+
+        # Calling a closed transfer fails cleanly before staging.
+        lt.bits = 8
+        lt.dtype = np.dtype("uint8")
+        lt._itemsize = 1
+        lt._in_shape = (2, 2)
+        lt._out_shape = (4, 4)
+        with self.assertRaisesRegex(RuntimeError, "closed"):
+            lt(np.zeros((2, 2), dtype=np.uint8), np.zeros((4, 4), dtype=np.uint8), 0, 255)
 
 
 if __name__ == "__main__":

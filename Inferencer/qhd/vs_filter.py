@@ -53,12 +53,15 @@ def artcnn_qhd(
 
     resolved_path, model_key = _resolve_model(model_path, model)
 
-    from .engine import Engine, LumaTransfer
+    from .engine import Engine, LumaTransfer, resolve_model_spec
+
+    # Validate ONNX weights, SHA-256 identity, and model/file agreement before touching CUDA.
+    validated = resolve_model_spec(resolved_path, model_key)
 
     device = torch.device("cuda", torch.cuda.current_device())
     stream = torch.cuda.Stream(device=device)
     with torch.cuda.stream(stream):
-        engine = Engine(resolved_path, clip.height, clip.width, model=model_key)
+        engine = Engine(resolved_path, clip.height, clip.width, model=model_key, _validated=validated)
         write_luma = LumaTransfer(engine, clip.format.bits_per_sample)
     return _build_filter(clip, write_luma)
 

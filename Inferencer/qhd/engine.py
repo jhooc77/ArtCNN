@@ -8,6 +8,7 @@ luma planes using AVX2 staged pinned memory and single-graph execution.
 import ctypes
 import hashlib
 from pathlib import Path
+import threading
 
 import numpy as np
 import onnx
@@ -419,6 +420,7 @@ class Engine:
         group_blocks=None,
         tile_hw=None,
         swizzle=None,
+        _validated=None,
     ):
         if height is None or width is None:
             raise ValueError("Expected positive height and width")
@@ -427,10 +429,40 @@ class Engine:
         if not (1 <= self.height <= 1080 and 1 <= self.width <= 1920):
             raise ValueError("Expected a positive luma plane within 1920x1080")
 
-        self.model_path, self.spec, weights_file = resolve_model_spec(model_path, model)
+        if _validated is not None:
+            self.model_path, self.spec, weights_file = _validated
+        else:
+            self.model_path, self.spec, weights_file = resolve_model_spec(model_path, model)
         self.model_name = self.spec["name"]
         self.channels = self.spec["channels"]
         self.is_qhd_bicubic = (self.height, self.width) == (1080, 1920)
+
+        if swizzle is not None:
+            self.swizzle = int(swizzle)
+        elif self.width >= 1920:
+            self.swizzle = self.spec["swizzle_1080p"]
+        else:
+            self.swizzle = self.spec["swizzle_720p"]
+        if not (0 <= self.swizzle <= 4):
+            raise ValueError(f"swizzle={self.swizzle} must be in [0, 4]")
+        self._tile_swizzle = 1
+
+        # Validate tiling schedules on CPU before touching CUDA or uploading weights.
+        self._plan_qhd = _plan_schedule(
+            self.spec, self.height, self.width,
+            use_bicubic=self.is_qhd_bicubic,
+            group_blocks=group_blocks,
+            tile_hw=tile_hw,
+        )
+        self._plan_native = (
+            _plan_schedule(
+                self.spec, self.height, self.width,
+                use_bicubic=False,
+                group_blocks=group_blocks,
+                tile_hw=tile_hw,
+            )
+            if self.is_qhd_bicubic else self._plan_qhd
+        )
 
         self.device = torch.device("cuda", torch.cuda.current_device())
         if torch.cuda.get_device_capability(self.device) != (8, 9):
@@ -439,14 +471,6 @@ class Engine:
         self.lib = _load_library()
         _check(self.lib.conv96_init(), "conv96_init")
         _check(self.lib.endpoints_init(), "endpoints_init")
-
-        if swizzle is not None:
-            self.swizzle = int(swizzle)
-        elif self.width >= 1920:
-            self.swizzle = self.spec["swizzle_1080p"]
-        else:
-            self.swizzle = self.spec["swizzle_720p"]
-        self._tile_swizzle = 1
 
         c = self.channels
         self._head_fn = getattr(self.lib, f"head{c}_tile")
@@ -470,22 +494,6 @@ class Engine:
                 packed = _pack_direct(kernel, c)
             self.weights.append(torch.from_numpy(np.array(packed, order="C", copy=True)).to(self.device))
             self.biases.append(torch.from_numpy(np.array(bias, dtype=np.float32, order="C", copy=True)).to(self.device))
-
-        self._plan_qhd = _plan_schedule(
-            self.spec, self.height, self.width,
-            use_bicubic=self.is_qhd_bicubic,
-            group_blocks=group_blocks,
-            tile_hw=tile_hw,
-        )
-        self._plan_native = (
-            _plan_schedule(
-                self.spec, self.height, self.width,
-                use_bicubic=False,
-                group_blocks=group_blocks,
-                tile_hw=tile_hw,
-            )
-            if self.is_qhd_bicubic else self._plan_qhd
-        )
 
         self.src = torch.zeros((self.height, self.width), device=self.device, dtype=torch.float32)
         if self.is_qhd_bicubic:
@@ -725,12 +733,23 @@ class Engine:
     def _ensure_native_graph(self):
         if self.native_graph is not None:
             return
-        self.native = torch.empty((self.height * 2, self.width * 2), device=self.device, dtype=torch.float32)
-        self.native_graph = torch.cuda.CUDAGraph()
-        self._forward_native()
-        self.stream.synchronize()
-        with torch.cuda.graph(self.native_graph):
+        native = torch.empty((self.height * 2, self.width * 2), device=self.device, dtype=torch.float32)
+        graph = torch.cuda.CUDAGraph()
+        prev_native = self.native
+        self.native = native
+        try:
             self._forward_native()
+            self.stream.synchronize()
+            with torch.cuda.graph(graph):
+                self._forward_native()
+        except Exception:
+            try:
+                self.stream.synchronize()
+            except Exception:
+                pass
+            self.native = prev_native
+            raise
+        self.native_graph = graph
 
     def _validate_input(self, luma):
         if (luma.device != self.device or luma.dtype != torch.float32
@@ -756,7 +775,12 @@ class Engine:
 
 
 class LumaTransfer:
-    """Copy pitched host code planes through the engine on its capture stream."""
+    """Copy pitched host code planes through the engine on its capture stream.
+
+    Calls and explicit close() are serialized by an internal lock because all
+    transfers share one pinned staging slot. Callers must keep source and
+    destination buffers valid and unmutated until __call__ returns.
+    """
 
     def __init__(self, engine, bits, *, use_mapped_out=None):
         if bits not in (8, 10):
@@ -774,6 +798,7 @@ class LumaTransfer:
         mapped_key = "use_mapped_out_10bit" if bits == 10 else "use_mapped_out_8bit"
         self._use_mapped_out = bool(engine.spec[mapped_key] if use_mapped_out is None else use_mapped_out)
         self._cudart = _load_cudart()
+        self._lock = threading.Lock()
 
         self.input = torch.empty(self._in_shape, dtype=code_dtype, device=engine.device)
         self.output = (
@@ -787,6 +812,7 @@ class LumaTransfer:
         self._dp_out = None
         self._h_params = None
         self._dp_params = None
+        self.graph = None
 
         try:
             self._h_in, self._dp_in = self._alloc_pinned(self._in_bytes, write_combined=1)
@@ -795,13 +821,18 @@ class LumaTransfer:
             _check(engine.lib.luma_set_frame_params(self._h_params, 0, (1 << bits) - 1), "frame params init")
 
             with torch.cuda.stream(engine.stream):
-                self.graph = torch.cuda.CUDAGraph()
+                graph = torch.cuda.CUDAGraph()
                 self._record_transfer()
                 engine.stream.synchronize()
-                with torch.cuda.graph(self.graph):
+                with torch.cuda.graph(graph):
                     self._record_transfer()
+                self.graph = graph
         except Exception:
-            self.close()
+            try:
+                engine.stream.synchronize()
+            except Exception:
+                pass
+            self._close_locked(raise_on_error=False)
             raise
 
     def _alloc_pinned(self, nbytes, write_combined):
@@ -837,20 +868,48 @@ class LumaTransfer:
                 "d2h luma codes",
             )
 
-    def close(self):
+    def _close_locked(self, *, raise_on_error):
         lib = getattr(self.engine, "lib", None) if hasattr(self, "engine") else None
-        for attr in ("_h_in", "_h_out", "_h_params"):
+        errors = []
+        for attr, dev_attr in (("_h_in", "_dp_in"), ("_h_out", "_dp_out"), ("_h_params", "_dp_params")):
             ptr = getattr(self, attr, None)
-            if ptr is not None:
+            if ptr is None:
+                continue
+            if lib is None:
                 setattr(self, attr, None)
-                if lib is not None:
-                    try:
-                        lib.luma_free_pinned(ptr)
-                    except Exception:
-                        pass
+                setattr(self, dev_attr, None)
+                continue
+            try:
+                status = lib.luma_free_pinned(ptr)
+            except Exception as exc:
+                errors.append(exc)
+                continue
+            if status:
+                errors.append(RuntimeError(f"ArtCNN luma_free_pinned failed for {attr} (CUDA error {status})"))
+                continue
+            setattr(self, attr, None)
+            setattr(self, dev_attr, None)
+        if errors and raise_on_error:
+            raise errors[0]
+
+    def close(self):
+        lock = getattr(self, "_lock", None)
+        if lock is not None:
+            with lock:
+                self._close_locked(raise_on_error=True)
+        else:
+            self._close_locked(raise_on_error=True)
 
     def __del__(self):
-        self.close()
+        try:
+            lock = getattr(self, "_lock", None)
+            if lock is not None:
+                with lock:
+                    self._close_locked(raise_on_error=False)
+            else:
+                self._close_locked(raise_on_error=False)
+        except Exception:
+            pass
 
     def __call__(self, source, destination, black, span):
         e = self.engine
@@ -863,12 +922,15 @@ class LumaTransfer:
         if not dst.flags.writeable:
             raise ValueError("Expected a writable output luma plane")
 
-        e.lib.copy_plane_h2d(self._h_in, src.ctypes.data, src.strides[0], e.width * size, e.height)
-        _check(e.lib.luma_set_frame_params(self._h_params, int(black), int(span)), "frame params")
-        with torch.cuda.stream(e.stream):
-            try:
-                self.graph.replay()
-            finally:
-                # The host owns the source and destination for the duration of this callback.
-                e.stream.synchronize()
-        e.lib.copy_plane_d2h(dst.ctypes.data, dst.strides[0], self._h_out, dst.shape[1] * size, dst.shape[0])
+        with self._lock:
+            if self._h_in is None or self._h_out is None or self._h_params is None or self.graph is None:
+                raise RuntimeError("LumaTransfer has been closed")
+            e.lib.copy_plane_h2d(self._h_in, src.ctypes.data, src.strides[0], e.width * size, e.height)
+            _check(e.lib.luma_set_frame_params(self._h_params, int(black), int(span)), "frame params")
+            with torch.cuda.stream(e.stream):
+                try:
+                    self.graph.replay()
+                finally:
+                    # The host owns the source and destination for the duration of this callback.
+                    e.stream.synchronize()
+            e.lib.copy_plane_d2h(dst.ctypes.data, dst.strides[0], self._h_out, dst.shape[1] * size, dst.shape[0])
